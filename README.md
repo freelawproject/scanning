@@ -111,10 +111,10 @@ docstring holds the rules of its own step.
 | 1. Upload | A volunteer uploads the scanned PDF of a volume. | `views.py` |
 | 2. Page completeness review | The page numbers are read and missing or bad pages are flagged. Staff approve the volume. | `page_numbers.py`, `views_process.py` |
 | 3. Layout detection and redaction | A YOLO model from [blackletter][bl] finds the regions of each page: headnotes and other editorial material, footnotes, blockquotes, the syllabus heading. The editorial material is redacted, and staff review the redactions. | `yolo.py`, `redactions.py`, `review_states.py` |
-| 4. OCR | Three engines read the whole volume: dots.mocr, Mistral OCR and Surya. Each read is cut to one opinion, and the text under a redaction or outside the opinion is marked. | `dots_mocr.py`, `mistral_ocr.py`, `surya.py`, `opinion_ocr.py` |
+| 4. OCR | Three engines read the whole volume: dots.mocr, Mistral OCR and Surya. The dots.mocr read starts by itself; staff start the Mistral and the Surya reads from the volume's page, and the ensemble waits until all three are in. Each read is cut to one opinion, and the text under a redaction or outside the opinion is marked. | `dots_mocr.py`, `mistral_ocr.py`, `surya.py`, `opinion_ocr.py` |
 | 5. Ensemble | The engines' blocks are aligned and put in reading order, then they vote. A block all engines read alike is kept as is, a majority wins, and a block with no majority is voted word by word. | `ensemble.py` |
 | 6. Text review | Disagreements and other doubts become cards. Volunteers answer the cards, and a curator approves the text of each opinion. | `opinion_cards.py`, `opinion_review.py`, `volunteers.py` |
-| 7. Tagging | The caselaw-block-tagger labels the caption and the skeleton of the approved text: parties, docket number, court, dates, attorneys, judges, disposition, author. | `tagger.py` |
+| 7. Tagging | The caselaw-block-tagger labels the caption and the skeleton of the approved text: parties, docket number, court, dates, attorneys, judges, disposition, author. It does not start by itself: a button on the opinion's review page starts it, or `retag_opinions` for a backlog. | `tagger.py` |
 | 8. Final XML | The approved text and the tagger's spans are merged into one XML document per opinion. | `casebody.py` |
 | 9. Export | The XML is stored for CourtListener. | `final_xml.py` |
 
@@ -135,7 +135,9 @@ Project's casebody, which is the shape CourtListener already reads:
   `otherdate`, `history`, `attorneys`, `judges`, `disposition`,
   `heading` and `syllabus`.
 - One `<opinion type="...">` follows for each writing of the case
-  (majority, concurrence, dissent), starting at its `author`.
+  (majority, concurrence, dissent). The first starts after the head
+  matter and may have no `author` (a per curiam); each later one starts
+  at its author line.
 - The body uses `p`, `blockquote`, `table`, `ul`/`ol`/`li`, `em`,
   `strong` and `sup`, with a `page-number` at every page the text
   crosses and `footnotemark`/`footnote` pairs.
@@ -161,8 +163,11 @@ to the `export/` prefix, and copies the file into its own storage
 `Opinion.xml_scan`.
 
 The key is stable, so a new approval or a new tagger run writes over
-it, and reopening the text review deletes it. The redacted PDF of an
-opinion is not exported yet.
+it, and reopening the text review deletes it on the next export tick.
+An opinion reopened and approved again before that tick keeps the old
+file until the tagger runs on the new text, so CourtListener may import
+the old text in that window; the next import reads the new one. The
+redacted PDF of an opinion is not exported yet.
 
 CourtListener reads the `schema` attribute and skips a document whose
 version it does not know. So a change of `casebody.SCHEMA` needs two
