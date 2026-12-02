@@ -1,6 +1,6 @@
 # Scanning Portal
 
-Upload portal for FLP volunteer scanners. Single-app Django project where `scanning/` is both the project package and the only app.
+Upload portal for FLP scanners. Single-app Django project where `scanning/` is both the project package and the only app.
 
 ## Quick Reference
 
