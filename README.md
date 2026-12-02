@@ -1,6 +1,6 @@
 # FLP Scanning Portal
 
-Upload portal for [Free Law Project](https://free.law) volunteer scanners to
+Upload portal for [Free Law Project](https://free.law) scanners to
 submit scanned legal documents (PDFs) for processing. A Django application that
 supports file uploads, staff review workflows, and S3-backed storage.
 
@@ -108,7 +108,7 @@ docstring holds the rules of its own step.
 
 | Step | What happens | Where |
 |---|---|---|
-| 1. Upload | A volunteer uploads the scanned PDF of a volume. | `views.py` |
+| 1. Upload | A member of our scanning team uploads the scanned PDF of a volume. | `views.py` |
 | 2. Page completeness review | The page numbers are read and missing or bad pages are flagged. Staff approve the volume. | `page_numbers.py`, `views_process.py` |
 | 3. Layout detection and redaction | A YOLO model from [blackletter][bl] finds the regions of each page: headnotes and other editorial material, footnotes, blockquotes, the syllabus heading. The editorial material is redacted, and staff review the redactions. | `yolo.py`, `redactions.py`, `review_states.py` |
 | 4. OCR | Three engines read the whole volume: dots.mocr, Mistral OCR and Surya. The dots.mocr read starts by itself; staff start the Mistral and the Surya reads from the volume's page, and the ensemble waits until all three are in. Each read is cut to one opinion, and the text under a redaction or outside the opinion is marked. | `dots_mocr.py`, `mistral_ocr.py`, `surya.py`, `opinion_ocr.py` |
@@ -173,9 +173,9 @@ CourtListener reads the `schema` attribute and skips a document whose
 version it does not know. So a change of `casebody.SCHEMA` needs two
 things outside this repository: support for the new version in
 CourtListener's importer, and an update of the public XML reference on
-the FLP wiki (tracked in [freelawproject/courtlistener#8165][docs]).
+the FLP wiki: [Scanned Case Law][docs].
 
-[docs]: https://github.com/freelawproject/courtlistener/issues/8165
+[docs]: https://wiki.free.law/c/courtlistener/help/case-law/scanned-case-law
 
 
 ## Data Model
