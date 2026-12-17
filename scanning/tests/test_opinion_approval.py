@@ -806,7 +806,7 @@ class TestTheEndpoints(ApprovalTestCase, ScanningTestCase):
                 ],
                 "sequence_count": 1,
                 "failed_sequences": [],
-                "model": "freelawproject/caselaw-block-tagger",
+                "model": tagger.MODEL,
                 "max_tokens": 8192,
             },
         }
