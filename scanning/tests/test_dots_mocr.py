@@ -2102,9 +2102,16 @@ class TestKnownEnqueuePaths(ScanningTestCase):
                 ("scanning/tagger.py", "ensure_run_jobs"),
                 # The tagger: one approved opinion per row (#272), from
                 # the approval of the text (#499) and the button of the
-                # review page, one helper in the view module. No tick
+                # review page, one helper in the view module, and from
+                # the backlog command after a change of the weights
+                # (#573), a staff-run command like reread_failed_pages.
+                # No tick
                 # pass, on purpose.
                 ("scanning/views_api.py", "ensure_tag_jobs"),
+                (
+                    "scanning/management/commands/retag_opinions.py",
+                    "ensure_tag_jobs",
+                ),
             },
             "Something new creates external-job rows. Row creation "
             "starts paid GPU work, so update this set only on purpose.",

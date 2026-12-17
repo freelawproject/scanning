@@ -101,6 +101,18 @@ boxes lists as blockquotes (#211), so a run that
 :data:`LIST_READERS` engines read as a list is the ``BLOCKQUOTE_LIST``
 card, which warns and changes nothing.
 
+**The syllabus (#518).** The OCR glue freezes the ``SYLLABUS``
+detection, the model's box over the heading line that opens a
+syllabus, as ``zones.syllabus``, and :func:`syllabus_start` stamps the
+body group the zone covers :data:`SYLLABUS_SHARE` of. The stamp names
+the start alone: the extent of the syllabus is read off the tagger's
+spans in ``casebody``, which the approved text carries the stamp to.
+The heading's words are the second signal (``casebody.is_syllabus_heading``),
+and :func:`syllabus_doubts` names each place the two disagree: a box
+on a block that is no syllabus heading, or on no block, and a syllabus
+heading with no box. Each is the ``SYLLABUS_UNSURE`` card, a warning
+that gates nothing; a page where both agree raises none.
+
 **A seventh step, the list (#428).** The OCR glue takes the bullet off
 every list item and writes one ``li`` mark per item, because the
 engines agree on the words and not on the glyph (``*``, ``•``, a
@@ -161,6 +173,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from functools import lru_cache
 from itertools import combinations
 
 from django.conf import settings
@@ -168,7 +181,14 @@ from django.db import transaction
 from django.db.models import Case, DateTimeField, F, Q, Value, When
 from django.utils import timezone
 
-from scanning import detections, markup, opinion_ocr, s3_sync
+from scanning import (
+    casebody,
+    detections,
+    markup,
+    opinion_ocr,
+    paragraphs,
+    s3_sync,
+)
 from scanning.models import (
     OPINION_ENSEMBLE_MAX_ATTEMPTS,
     OPINION_ENSEMBLE_OWED,
@@ -216,7 +236,13 @@ logger = logging.getLogger(__name__)
 #: of dashes, a paragraph or section sign, an empty bracket), and a
 #: voted token printed against the one before it carries ``attach``
 #: (:func:`_pairs`), which moves the positions once more.
-SCHEMA_VERSION = 15
+#: 16 puts a picture in the footnotes by the zone or a section edit,
+#: like a block of text (#486).
+#: 17 stamps ``syllabus_start`` on the body group under the syllabus
+#: zone, writes that zone beside the other two, and gives the page its
+#: ``syllabus_doubt`` entries (#518).
+SCHEMA_VERSION = 17
+SCHEMA_VERSION = 16
 
 #: The file, beside the ``{engine}.json`` files of the OCR glue. A
 #: build over human edits writes ``ensemble.e{n}.json`` instead, with
@@ -293,6 +319,17 @@ FOOTNOTE_SHARE = 0.5
 #: writes it under (``opinion_ocr.ZONES``, #411).
 BLOCKQUOTES = "blockquotes"
 
+#: The name of the syllabus zone of a page, the key the OCR glue
+#: writes it under (``opinion_ocr.ZONES``, #518): the detection over
+#: the heading line that opens a syllabus.
+SYLLABUS = "syllabus"
+
+#: The share of a group's box the syllabus zone must cover for the
+#: group to open the syllabus (#518). The value of the footnote zone:
+#: the zone is the model's box over one heading line, and the group
+#: under it is that line, so the two boxes are nearly one.
+SYLLABUS_SHARE = 0.5
+
 #: The share of a group's box the blockquote zone must cover for the
 #: group to be in the quote (#411). The value of the footnote zone: an
 #: engine that joins a quote and the next paragraph into one block
@@ -357,11 +394,13 @@ ENSEMBLE_CHECKS = frozenset(
         OpinionCheck.PAGE_NOT_READ,
         OpinionCheck.FOOTNOTE_UNSURE,
         OpinionCheck.BLOCKQUOTE_LIST,
+        OpinionCheck.SYLLABUS_UNSURE,
         OpinionCheck.UNRESOLVED_EDIT,
         # No writer since the pictures are review 2's boxes: here so
         # the rebuild deletes the rows written before.
         OpinionCheck.FIGURE_ONE_ENGINE,
         OpinionCheck.FIGURE_TO_CHECK,
+        OpinionCheck.FOREIGN_FOOTNOTES,
     }
 )
 
@@ -535,6 +574,15 @@ _REPORTER_WORDS = 4
 _AFTER_REPORTER = ",;:)"
 
 
+#: Every leading part of every :data:`REPORTERS` name, the name itself
+#: included: a run of words whose spaceless join is none of these, and
+#: no name followed by :data:`_AFTER_REPORTER`, starts no name, so
+#: :func:`_join_reporters` stops there.
+_REPORTER_PREFIXES = frozenset(
+    name[:end] for name in REPORTERS for end in range(1, len(name) + 1)
+)
+
+
 def _reporter(text: str) -> str | None:
     """Return a reporter name of :data:`REPORTERS` spelled without its
     spaces, with what follows it, or None when ``text`` is none."""
@@ -546,15 +594,35 @@ def _reporter(text: str) -> str | None:
 def _join_reporters(words: list[str]) -> list[str]:
     """Join the words of a spaced reporter name into one word, its
     spacing kept: ``131 L. Ed. 2d 490`` is three words, as an engine
-    that writes ``L.Ed.2d`` reads it."""
+    that writes ``L.Ed.2d`` reads it.
+
+    The longest run of two to :data:`_REPORTER_WORDS` words that
+    :func:`_reporter` reads as a name wins. The run grows one word at a
+    time and stops at the first join that neither starts a name
+    (:data:`_REPORTER_PREFIXES`) nor is one with what may follow it,
+    because no longer run can then be a name: almost every word of a
+    text stops at itself, where trying every window of every word made
+    this the cost of a rebuild (half a million joins for one opinion).
+    """
     out: list[str] = []
     index = 0
-    while index < len(words):
-        for size in range(min(_REPORTER_WORDS, len(words) - index), 1, -1):
-            if _reporter(" ".join(words[index : index + size])):
-                out.append(" ".join(words[index : index + size]))
-                index += size
+    count = len(words)
+    while index < count:
+        joined = ""
+        best = 0
+        for size in range(1, min(_REPORTER_WORDS, count - index) + 1):
+            # A word may hold a space (a lone quote joined back onto it):
+            # the join is spaceless, as :func:`_reporter` makes it.
+            word = words[index + size - 1]
+            joined += "".join(word.split()).translate(_SAME_CHARACTER)
+            is_name = joined.rstrip(_AFTER_REPORTER) in REPORTERS
+            if size >= 2 and is_name:
+                best = size
+            if not (is_name or joined in _REPORTER_PREFIXES):
                 break
+        if best:
+            out.append(" ".join(words[index : index + best]))
+            index += best
         else:
             out.append(words[index])
             index += 1
@@ -705,6 +773,7 @@ def _strip_markup(fragment: str) -> str:
     return _TAG.sub(" ", _MD_IMAGE.sub(" ", fragment))
 
 
+@lru_cache(maxsize=8192)
 def compare_text(text: str, *, hyphen_gaps: bool = True) -> str:
     """Return the text as the vote compares it, never as it is shown.
 
@@ -724,6 +793,10 @@ def compare_text(text: str, *, hyphen_gaps: bool = True) -> str:
         it, and folded it would end in a range.
     :returns: The key.
     :rtype: str
+
+    Cached: a pure function of its two arguments, and a rebuild keys
+    the same texts again and again (the alignment, the vote and every
+    card of a group).
     """
     folded = unicodedata.normalize("NFKC", text).translate(_SAME_CHARACTER)
     folded = _DOT_RUN.sub("...", _MARKUP.sub("", folded))
@@ -737,8 +810,11 @@ def compare_text(text: str, *, hyphen_gaps: bool = True) -> str:
         folded = _WORD_HYPHEN.sub("", _HYPHEN_GAP.sub("-", folded))
     folded = _QUOTE_GAP.sub("", folded)
     folded = _BRACKET_GAP.sub("[]", folded)
+    # Every name of :data:`REPORTERS` holds a period, and no fold of
+    # ``_SAME_CHARACTER`` makes one, so a word with none is no name.
     folded = " ".join(
-        _reporter(word) or word for word in _join_reporters(folded.split())
+        (_reporter(word) if "." in word else None) or word
+        for word in _join_reporters(folded.split())
     )
     return _WS.sub(" ", folded).strip()
 
@@ -2725,6 +2801,95 @@ def list_readers(group: dict) -> list[str]:
     )
 
 
+def syllabus_start(group: dict, zones: list[list[float]]) -> bool:
+    """Return whether one aligned group opens a syllabus (#518).
+
+    **The one rule**, the shape of :func:`quoted`: a body group the
+    syllabus zone covers :data:`SYLLABUS_SHARE` of. The build stamps
+    the first kept group of each zone in the order the page is written
+    and no other (:func:`_take_zone`), so a box taller than the heading
+    line opens one run, and a dropped block under it takes no stamp.
+    The zone is the
+    ``SYLLABUS`` detection of the run, the model's box over the
+    heading line that opens a syllabus, or a curator's own box in
+    review 2, so the stamp says where a syllabus starts and nothing
+    about where it ends: the final XML reads the extent off the
+    tagger's spans (``casebody.syllabus_range``). A footnote is never
+    a syllabus, so a group in the footnotes is not stamped.
+
+    :param group: One group of :func:`align_page`, with its
+        ``section`` set.
+    :param zones: The page's syllabus zones, in points.
+    :rtype: bool
+    """
+    return (
+        group.get("section", BODY) == BODY
+        and bool(zones)
+        and zone_share(group["box_pt"], zones) >= SYLLABUS_SHARE
+    )
+
+
+def _take_zone(group: dict, open_zones: list[list[float]]) -> bool:
+    """Stamp one kept group with the first open syllabus zone it opens,
+    and close that zone. The zones are taken in the order the page is
+    written, one group each."""
+    for zone in open_zones:
+        if syllabus_start(group, [zone]):
+            open_zones.remove(zone)
+            return True
+    return False
+
+
+def syllabus_doubts(
+    groups: list[dict], zones: list[list[float]]
+) -> list[dict]:
+    """Return each place the two syllabus signals disagree (#518).
+
+    **The one rule** of the ``SYLLABUS_UNSURE`` card. A stamped group
+    whose words are no syllabus heading (``casebody.is_syllabus_heading``)
+    is a ``box`` doubt: the model, or a curator, drew the box on other
+    text, and the final XML opens the syllabus there. A zone with no
+    stamped group under it is a ``box`` doubt with no text. A body
+    heading whose words are a syllabus heading and that carries no
+    stamp is a ``heading`` doubt: the model drew no box, and the final
+    XML opens the syllabus at the words alone. A box on a heading with
+    the words is the clean case and no doubt.
+
+    :param groups: The page's kept groups (the document's entries).
+    :param zones: The page's syllabus zones, in points.
+    :returns: ``[{"doubt": "box" | "heading", "text": the block's
+        first words}, ...]``, in reading order.
+    :rtype: list[dict]
+    """
+    doubts = []
+    stamped = [g for g in groups if g.get("syllabus_start")]
+    for group in stamped:
+        if not casebody.is_syllabus_heading(group.get("text")):
+            doubts.append({"doubt": "box", "text": _first_words(group)})
+    for zone in zones:
+        # Each zone on its own: a page two cases share can hold two.
+        if not any(
+            zone_share(group["box_pt"], [zone]) >= SYLLABUS_SHARE
+            for group in stamped
+        ):
+            doubts.append({"doubt": "box", "text": ""})
+    for group in groups:
+        if (
+            group.get("section", BODY) == BODY
+            and group.get("kind") == markup.HEADING
+            and not group.get("syllabus_start")
+            and casebody.is_syllabus_heading(group.get("text"))
+        ):
+            doubts.append({"doubt": "heading", "text": _first_words(group)})
+    return doubts
+
+
+def _first_words(group: dict, limit: int = 8) -> str:
+    """Return the first words of a group's text."""
+    words = (group.get("text") or "").split()
+    return " ".join(words[:limit]) + (" ..." if len(words) > limit else "")
+
+
 def blockquote_runs(groups: list[dict]) -> list[dict]:
     """Return the blockquotes of one page, one per run of quoted groups
     (#411).
@@ -3479,6 +3644,9 @@ def _counts() -> dict:
         "undetected_agreed": 0,
         "footnote_groups": 0,
         "footnote_doubt": 0,
+        # The places the two syllabus signals disagree (#518), the
+        # ``SYLLABUS_UNSURE`` card.
+        "syllabus_doubt": 0,
         "blockquotes": 0,
         "blockquote_lists": 0,
         "lists": 0,
@@ -3984,7 +4152,7 @@ def build_page(
         "pdf_page": first.get("pdf_page"),
         "source": first.get("source"),
         "frame": None,
-        "zones": {FOOTNOTES: [], BLOCKQUOTES: []},
+        "zones": {FOOTNOTES: [], BLOCKQUOTES: [], SYLLABUS: []},
         "text": "",
         "footnotes": "",
         # One entry per blockquote of the body text (#411).
@@ -4044,7 +4212,8 @@ def build_page(
     }
     zones = _zones_of(read, FOOTNOTES)
     quotes = _zones_of(read, BLOCKQUOTES)
-    entry["zones"] = {FOOTNOTES: zones, BLOCKQUOTES: quotes}
+    starts = _zones_of(read, SYLLABUS)
+    entry["zones"] = {FOOTNOTES: zones, BLOCKQUOTES: quotes, SYLLABUS: starts}
     groups = align_page(units, width, height, zones)
     # The columns of the page, off every group of it and before the
     # split into sections (#399): the footnotes are set in two columns
@@ -4055,34 +4224,29 @@ def build_page(
     # dropped (#376), so an edit whose block a redaction now takes says
     # so and never lands on a neighbour.
     unresolved: list[dict] = []
-    # A picture takes no edit (#463): it is a box of review 2, the views
-    # refuse every edit of it, and a box copy must not land one. So a
-    # drop lands on the text groups alone, and an old drop of the words
-    # under a picture lands on the words, which the box took already,
-    # and never on the picture.
+    # A picture takes no edit of its text, its quote or its drop
+    # (#463): it is a box of review 2, the views refuse those edits of
+    # it, and a box copy must not land one. So a drop lands on the text
+    # groups alone, and an old drop of the words under a picture lands
+    # on the words, which the box took already, and never on the
+    # picture. It takes a section (#486): a picture can be part of a
+    # footnote.
     texts = [group for group in groups if not group.get("figure")]
-    for kind, key in (
-        (OpinionEdit.Kind.SECTION, "_section_edit"),
-        (OpinionEdit.Kind.TEXT, "_text_edit"),
-        (OpinionEdit.Kind.BLOCKQUOTE, "_quote_edit"),
-        (OpinionEdit.Kind.DROP, "_drop_edit"),
+    for kind, key, targets in (
+        (OpinionEdit.Kind.SECTION, "_section_edit", groups),
+        (OpinionEdit.Kind.TEXT, "_text_edit", texts),
+        (OpinionEdit.Kind.BLOCKQUOTE, "_quote_edit", texts),
+        (OpinionEdit.Kind.DROP, "_drop_edit", texts),
     ):
         wanted = [edit for edit in edits if edit["kind"] == kind]
-        landed = land_edits([edit["box_pt"] for edit in wanted], texts)
+        landed = land_edits([edit["box_pt"] for edit in wanted], targets)
         for here, edit in enumerate(wanted):
             if here in landed:
-                texts[landed[here]][key] = edit
+                targets[landed[here]][key] = edit
             else:
                 unresolved.append(_unresolved(edit, EDIT_NO_GROUP))
     by_section: dict[str, list[dict]] = {BODY: [], FOOTNOTES: []}
     for group in groups:
-        if group.get("figure"):
-            # A picture is body text in its place (#463): no zone moves
-            # it to the footnotes and none makes it a quote.
-            group["section"], group["footnote_doubt"] = BODY, False
-            group["blockquote"] = group["_zone_blockquote"] = False
-            by_section[BODY].append(group)
-            continue
         group["section"], group["footnote_doubt"] = section(group, zones)
         placed = group.get("_section_edit")
         if placed and placed["section"] in by_section:
@@ -4090,6 +4254,13 @@ def build_page(
             # not decide and the engines' label raises no doubt.
             group["section"] = placed["section"]
             group["footnote_doubt"] = False
+        if group.get("figure"):
+            # A picture takes its section like a block of text (#486),
+            # because a footnote can hold one, and is never a quote
+            # (#463). It reads nothing, so no label raises a doubt.
+            group["blockquote"] = group["_zone_blockquote"] = False
+            by_section[group["section"]].append(group)
+            continue
         group["blockquote"] = quoted(group, quotes)
         # The flag of the zone, for the place of a dropped group in the
         # runs: an edit whose block a redaction takes is not applied,
@@ -4122,13 +4293,24 @@ def build_page(
     # blockquote runs (#411): a dropped paragraph outside every quote
     # still parts two quotes.
     sequence: list[dict] = []
+    # One start per syllabus zone (#518): the first kept group under
+    # it, in the order the page is written, after the drops and the
+    # order edits. A box taller than the heading line covers the
+    # paragraphs under it too, and a stamp on each would part a
+    # paragraph a column cut (``paragraphs._joins``); a stray mark the
+    # box covers first is dropped and must not take the stamp.
+    open_zones = list(starts)
     for group in ordered:
         if group.get("figure") and not group["excluded"]:
             entry["groups"].append(
-                _figure_entry(group, len(entry["groups"]), offsets[BODY])
+                _figure_entry(
+                    group, len(entry["groups"]), offsets[group["section"]]
+                )
             )
             sequence.append(entry["groups"][-1])
             entry["counts"]["figures"] += 1
+            if group["section"] == FOOTNOTES:
+                entry["counts"]["footnote_groups"] += 1
             continue
         read_back = resolve(group)
         # A person said the block is not text: the bleed-through of
@@ -4232,6 +4414,7 @@ def build_page(
                 quote_span = [int(v) for v in quote["span"]]
                 group["blockquote"] = False
         name = group["section"]
+        stamped = _take_zone(group, open_zones)
         start = offsets[name]
         end = start + len(read_back["text"])
         offsets[name] = end + len(PARAGRAPH_GAP)
@@ -4247,6 +4430,7 @@ def build_page(
                 "blockquote": group["blockquote"],
                 "quote_span": quote_span,
                 "quote_edit": (quote or {}).get("id"),
+                "syllabus_start": stamped,
                 "list_by": list_readers(group),
                 "box_pt": group["box_pt"],
                 "start": start,
@@ -4316,14 +4500,17 @@ def build_page(
         if group["footnote_doubt"]:
             entry["counts"]["footnote_doubt"] += 1
 
-    # A picture never goes to the footnotes (#463), so it is in no
-    # block's ``below`` and has none of its own.
-    texts = [g for g in entry["groups"] if g["kind"] != markup.FIGURE]
-    for group in texts:
+    # A picture goes to the footnotes like a block (#486), so it is in
+    # the ``below`` of a block above it and has one of its own.
+    for group in entry["groups"]:
         if group["section"] == BODY:
-            group["below"] = blocks_below(texts, group)
+            group["below"] = blocks_below(entry["groups"], group)
     entry["text"] = PARAGRAPH_GAP.join(parts[BODY])
     entry["footnotes"] = PARAGRAPH_GAP.join(parts[FOOTNOTES])
+    entry["syllabus_doubt"] = syllabus_doubts(
+        entry["groups"], entry["zones"][SYLLABUS]
+    )
+    entry["counts"]["syllabus_doubt"] = len(entry["syllabus_doubt"])
     entry["blockquotes"] = blockquote_runs(sequence)
     entry["counts"]["blockquotes"] = len(entry["blockquotes"])
     entry["lists"] = list_runs(sequence)
@@ -4367,33 +4554,38 @@ def _figure_entry(group: dict, group_id: int, offset: int) -> dict:
     """Return the document entry of one picture group (#463).
 
     The shape of a text group, so every reader of the groups reads it,
-    with no text: ``start`` and ``end`` are the place in the body text
-    the picture sits at, and the body text takes no paragraph for it.
+    with no text: ``start`` and ``end`` are the place in the text of
+    its section the picture sits at, and that text takes no paragraph
+    for it. A picture in the footnotes is part of the note it follows
+    (#486), the rule of a group with no label.
     ``figure`` holds the box and the size the picture has on the page,
     which the cut and the approved text read. It has no ``level``: the
     engines vote on no text here.
 
     :param group: The picture group of :func:`align_page`.
     :param group_id: Its id in the page.
-    :param offset: The body offset it sits at.
+    :param offset: The offset it sits at, in the text of its section.
     :returns: The entry.
     :rtype: dict
     """
     box = group["box_pt"]
     engines = _ranked(group["engines"])
+    name = group["section"]
     return {
         "id": group_id,
-        # Body text whatever band it sits in: the approved text reads
-        # the body band alone, and a picture at the head or the foot of
-        # a page is still a picture of the opinion, cut and paid for.
-        "band": "body",
+        # In the body, the body band whatever band it sits in: the
+        # approved text reads the body band alone, and a picture at the
+        # head or the foot of a page is still a picture of the opinion,
+        # cut and paid for. The footnotes have one band of their own.
+        "band": "body" if name == BODY else group["band"],
         "column": group["column"],
-        "section": BODY,
+        "section": name,
         "footnote_doubt": False,
         "footnote_by": [],
         "blockquote": False,
         "quote_span": None,
         "quote_edit": None,
+        "syllabus_start": False,
         "list_by": [],
         "box_pt": box,
         "start": offset,
@@ -4408,7 +4600,7 @@ def _figure_entry(group: dict, group_id: int, offset: int) -> dict:
         "n_low_confidence": 0,
         "level": None,
         "human": None,
-        "section_edit": None,
+        "section_edit": (group.get("_section_edit") or {}).get("id"),
         "tokens": [],
         "text": "",
         "kind": markup.FIGURE,
@@ -4485,7 +4677,12 @@ def disagreement_level(group: dict, engines: int) -> str | None:
     the same fact as a block a majority read whole. A block a person
     wrote (``HUMAN``) blocks for the open words they left as they
     were, warns for the majority words they left, and for nothing
-    else. Every other place :func:`_differs` answers for is a warning.
+    else. An open word whose readings differ only in spacing,
+    punctuation, quote marks or capitals (``blocking_types.MINOR``)
+    blocks nothing while the text holds one of the agreeing readings
+    (``blocking_types.settles_minor``): a group whose every open word
+    is settled so warns.
+    Every other place :func:`_differs` answers for is a warning.
 
     :param group: One group of the document.
     :param engines: How many engines the document holds.
@@ -4497,8 +4694,52 @@ def disagreement_level(group: dict, engines: int) -> str | None:
     if group["agreement"] == SINGLE:
         return BLOCKING
     if group["agreement"] in (VOTED, HUMAN) and group.get("n_low_confidence"):
-        return BLOCKING
+        return WARNING if _open_words_minor(group) else BLOCKING
     return WARNING
+
+
+def _open_words_minor(group: dict) -> bool:
+    """Return whether every open word of a voted group is minor.
+
+    The open words are the blocking review's word cards of the group
+    (``blocking_review.open_words``), and a block with more of them
+    than ``MANY_OPEN_WORDS`` is judged whole, as its one card is. Each
+    is minor when ``blocking_types.type_of`` names a reason of
+    ``blocking_types.MINOR``: two readings agree in their letters and
+    digits. A group with no word card to judge stays blocking.
+
+    :param group: One voted or human group with open words.
+    :returns: Whether the group warns instead of blocking.
+    :rtype: bool
+    """
+    # Imported here: ``blocking_review`` reads this module.
+    from scanning import blocking_review, blocking_types
+
+    engines = group.get("engines")
+    if not isinstance(engines, dict) or not all(
+        isinstance(unit, dict) and "text" in unit for unit in engines.values()
+    ):
+        # No readings to judge: the open count alone blocks.
+        return False
+    words = blocking_review.open_words(group)
+    if not words:
+        return False
+    # Minor, and the text already holds a reading of the agreeing ones
+    # (``blocking_types.settles_minor``): a text that holds the odd
+    # engine's word (``hold`` beside two ``held``) still blocks.
+    if len(words) > blocking_review.MANY_OPEN_WORDS:
+        readings = [
+            group["engines"][name]["text"]
+            for name in blocking_review._present(group)
+        ]
+        return blocking_types.settles_minor(readings, group.get("text") or "")
+    return all(
+        blocking_types.settles_minor(
+            [r["word"] for r in word["readings"]],
+            "" if word.get("gap") else word.get("token") or "",
+        )
+        for word in words
+    )
 
 
 def build_document(
@@ -4934,6 +5175,22 @@ def rebuild_findings(opinion: Opinion, document: dict) -> int:
                 standing,
             )
         )
+    # The footnotes of the opinion before, on a first page it ends on
+    # (#457): the page shows them and the approved text leaves them
+    # out, by the rule the approval runs, so the card and the text
+    # cannot disagree. It informs alone and no answer keeps a note.
+    foreign = paragraphs.foreign_footnotes(document)
+    if foreign:
+        cards.append(
+            _card(
+                opinion,
+                foreign[0]["pages"][0],
+                OpinionCheck.FOREIGN_FOOTNOTES,
+                Issue.Severity.WARNING,
+                _foreign_footnotes_message(foreign),
+                standing,
+            )
+        )
     for page in document["pages"]:
         page_number = page["page_in_opinion"]
         counts = page["counts"]
@@ -5063,6 +5320,27 @@ def rebuild_findings(opinion: Opinion, document: dict) -> int:
                     standing,
                 )
             )
+        if counts.get("syllabus_doubt"):
+            # The two signals of the syllabus disagree (#518): a
+            # warning the reader dismisses, and a log line so the case
+            # is looked at later.
+            card = _card(
+                opinion,
+                page_number,
+                OpinionCheck.SYLLABUS_UNSURE,
+                Issue.Severity.WARNING,
+                _syllabus_message(page),
+                standing,
+            )
+            cards.append(card)
+            if card.dismissal is None:
+                logger.error(
+                    "%s of scan %s, page %s: %s",
+                    opinion,
+                    opinion.scan_id,
+                    page_number + 1,
+                    card.message,
+                )
         if counts.get("figures") or counts.get("figure_partial"):
             cards.append(
                 _card(
@@ -5218,6 +5496,41 @@ def _partial_message(page: dict) -> str:
     )
 
 
+def _foreign_footnotes_message(foreign: list[dict]) -> str:
+    """Return the line of the ``FOREIGN_FOOTNOTES`` card (#457).
+
+    It names the notes by their labels, so the reader finds them on the
+    page, and says where they do not go: a note the rule took by
+    mistake is one the reader can still report.
+
+    :param foreign: ``paragraphs.foreign_footnotes`` of the document.
+    :returns: The message.
+    :rtype: str
+    """
+    labels = [note["label"] for note in foreign if note["label"]]
+    rest = any(note["label"] is None for note in foreign)
+    named = []
+    if rest:
+        named.append("the end of a footnote of the page before")
+    if labels:
+        named.append(
+            ("footnote " if len(labels) == 1 else "footnotes ")
+            + ", ".join(labels)
+        )
+    what = " and ".join(named)
+    if len(labels) + rest == 1:
+        return (
+            f"At the foot of this page, {what} belongs to the opinion "
+            "before. The page shows it, but the approved text and the "
+            "final XML leave it out."
+        )
+    return (
+        f"At the foot of this page, {what} belong to the opinion before. "
+        "The page shows them, but the approved text and the final XML "
+        "leave them out."
+    )
+
+
 def _footnote_message(page: dict) -> str:
     """Return the line of one ``FOOTNOTE_UNSURE`` card (#399).
 
@@ -5239,6 +5552,30 @@ def _footnote_message(page: dict) -> str:
         f"{named} read {count} block(s) of this page as a footnote, but no "
         "footnote detection covers them. They are in the body text."
     )
+
+
+def _syllabus_message(page: dict) -> str:
+    """Return the line of one ``SYLLABUS_UNSURE`` card (#518)."""
+    lines = []
+    for doubt in page.get("syllabus_doubt") or []:
+        if doubt["doubt"] == "heading":
+            lines.append(
+                f'The heading "{doubt["text"]}" has no SYLLABUS detection: '
+                "the final XML opens the syllabus at its words. Draw the "
+                "box in step 2 if the model missed it."
+            )
+        elif doubt["text"]:
+            lines.append(
+                f'A SYLLABUS detection sits on "{doubt["text"]}", which is '
+                "no syllabus heading: the final XML opens the syllabus "
+                "there. Move or dismiss the box in step 2 if it is wrong."
+            )
+        else:
+            lines.append(
+                "A SYLLABUS detection covers no block of text. Move or "
+                "dismiss the box in step 2."
+            )
+    return " ".join(lines)
 
 
 #: How many words of a group the ``BLOCKQUOTE_LIST`` card quotes.
@@ -5607,6 +5944,11 @@ def write(opinion: Opinion, documents: dict[str, dict]) -> dict:
             )
             write_rows(opinion, document)
             rebuild_findings(opinion, document)
+            # The blocking cards as rows, after the findings they hang
+            # on. Imported here: ``opinion_cards`` reads this module.
+            from scanning import opinion_cards
+
+            opinion_cards.sync(opinion, document)
             digest = opinion_figures.ledger_digest(opinion, document)
             stamped = Opinion.objects.filter(
                 pk=opinion.pk,

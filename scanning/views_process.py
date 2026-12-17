@@ -50,6 +50,7 @@ from scanning import (
     surya,
     tagger,
     tasks,
+    volunteers,
     yolo,
 )
 from scanning.badpage import scoring as badpage_scoring
@@ -70,6 +71,7 @@ from scanning.models import (
     JobStatus,
     Opinion,
     OpinionBoundary,
+    OpinionCard,
     OpinionReviewStatus,
     OpinionScan,
     PageEdit,
@@ -1620,6 +1622,13 @@ def serve_final_pdf(request: HttpRequest, pk: int) -> HttpResponse:
         )
     response = FileResponse(path.open("rb"), content_type="application/pdf")
     response["X-Scan-Preview"] = "bitonal"
+    if request.GET.get("run") == str(run.pk):
+        # The address names the run whose copy this is, and a run's copy
+        # never changes, so the browser may keep it: the card review of
+        # every volume fetches the next volume's copy ahead of time
+        # (``final_pdf_url``). Without the run the answer stays uncached,
+        # because a new run changes the copy behind the same address.
+        response["Cache-Control"] = "private, max-age=3600"
     return response
 
 
@@ -2035,6 +2044,18 @@ def opinion_pdf_url(
     """
     scan = get_object_or_404(Scan.without_caches(), pk=pk)
     opinion = get_object_or_404(Opinion, pk=opinion_pk, scan=scan)
+    if (
+        volunteers.of_request(request)
+        and not OpinionCard.objects.filter(
+            opinion=opinion, assigned_to=request.user
+        ).exists()
+    ):
+        # A volunteer reads the crops of the opinions they hold a card
+        # of and no other (``scanning.volunteers``).
+        return JsonResponse(
+            {"status": "error", "message": volunteers.CARD_MESSAGE},
+            status=403,
+        )
     if not opinion_pdf.is_written(opinion):
         return _json_404(
             OPINION_PDF_NOT_WRITTEN_MESSAGE,
@@ -4924,6 +4945,7 @@ def add_page_insert(request: HttpRequest, pk: int) -> JsonResponse:
         {
             "status": "ok",
             "page_number": label,
+            "anchor_pdf_page": anchor,
             "edit_id": edit.pk,
             "image_url": edit.image.url,
             "kind": kind,
@@ -5407,6 +5429,28 @@ CARD_REVIEW_WRITES = (
 )
 
 
+def final_pdf_url(scan, flags: dict | None = None) -> str | None:
+    """Return the address of the copy step 2 draws, named by its run.
+
+    The card review's crops read it, and the walk of every volume
+    fetches the next volume's ahead of time: the run in the address lets
+    the browser keep the answer (``serve_final_pdf``). None when the
+    boxes are not measured against the corrected volume, whose page then
+    reads the review-1 copy.
+
+    :param scan: The scan, with ``ocr_results`` loaded.
+    :param flags: :func:`_review_flags` of the scan, when the caller has it.
+    :returns: The address, or None.
+    """
+    flags = flags if flags is not None else _review_flags(scan)
+    if not flags["final_space"]:
+        return None
+    return (
+        reverse("serve_final_pdf", kwargs={"pk": scan.pk})
+        + f"?run={flags['final_run'].pk}"
+    )
+
+
 @login_required
 def scan_card_review(request: HttpRequest, pk: int) -> HttpResponse:
     """Review the boxes of a volume one after the next (``card_review``).
@@ -5420,6 +5464,10 @@ def scan_card_review(request: HttpRequest, pk: int) -> HttpResponse:
     cut from the PDF step 2 draws, chosen by the rule step 2 reads
     (``final_space``).
 
+    ``?group=`` shows one kind of card alone (``card_review.GROUPS``),
+    with a link to the next volume that holds that kind: the walk of
+    every volume, one volume at a time (:func:`all_card_review`).
+
     :param request: The HTTP request.
     :param pk: Scan primary key.
     :return: The rendered page.
@@ -5428,20 +5476,55 @@ def scan_card_review(request: HttpRequest, pk: int) -> HttpResponse:
     scan = get_object_or_404(Scan.without_caches("ocr_results"), pk=pk)
     flags = _review_flags(scan)
     kwargs = {"pk": scan.pk}
-    pdf_route = "serve_final_pdf" if flags["final_space"] else "serve_scan_pdf"
     review_open = scan.status == Status.READY_FOR_REDACTION_REVIEW
+    group = request.GET.get("group")
+    if group not in card_review.GROUPS:
+        group = None
+    cards_url = reverse("scan_review_cards", kwargs=kwargs)
+    walk = None
+    if group:
+        # ``group`` is one of ``GROUPS``: a plain word.
+        cards_url += "?group=" + group
+        later = [
+            other
+            for other in card_review.queue_scan_ids(group)
+            if other > scan.pk
+        ]
+        walk = {
+            "left": len(later),
+            # The next volume's page itself, and its copy to fetch ahead
+            # of time; past the last volume, the tabs.
+            "next_url": (
+                reverse("scan_card_review", kwargs={"pk": later[0]})
+                + "?group="
+                + group
+                if later
+                else reverse("all_card_review")
+            ),
+            "next_pdf_url": (
+                final_pdf_url(
+                    Scan.without_caches("ocr_results").get(pk=later[0])
+                )
+                if later
+                else None
+            ),
+            "all_url": reverse("all_card_review"),
+        }
     config = {
         "scan": scan.pk,
         # The labels a drawn box may take: the server's own table, so
         # the page keeps no copy of ``LABEL_IDS`` (#343).
         "labels": [{"name": label.name, "id": label.value} for label in Label],
-        "pdf_url": reverse(pdf_route, kwargs=kwargs),
-        "cards_url": reverse("scan_review_cards", kwargs=kwargs),
+        "pdf_url": final_pdf_url(scan, flags)
+        or reverse("serve_scan_pdf", kwargs=kwargs),
+        "cards_url": cards_url,
         "step2_url": reverse("scan_process", kwargs=kwargs) + "?step=2",
         "review_open": review_open,
         "urls": {
             name: reverse(name, kwargs=kwargs) for name in CARD_REVIEW_WRITES
         },
+        "next_url": walk["next_url"] if walk else None,
+        "next_pdf_url": walk["next_pdf_url"] if walk else None,
     }
     return render(
         request,
@@ -5451,6 +5534,8 @@ def scan_card_review(request: HttpRequest, pk: int) -> HttpResponse:
             "config": config,
             "review_open": review_open,
             "step2_url": config["step2_url"],
+            "group": group,
+            "walk": walk,
         },
     )
 
@@ -5467,4 +5552,60 @@ def scan_review_cards(request: HttpRequest, pk: int) -> JsonResponse:
     :return: ``{status, cards}``.
     """
     scan = get_object_or_404(Scan.without_caches(), pk=pk)
-    return JsonResponse({"status": "ok", "cards": card_review.cards(scan)})
+    group = request.GET.get("group")
+    groups = {group} if group in card_review.GROUPS else None
+    return JsonResponse(
+        {"status": "ok", "cards": card_review.cards(scan, groups)}
+    )
+
+
+#: How long the grand totals of the tabs are kept: the editor's note
+#: count reads the redactions of every page that holds a note box.
+CARD_QUEUE_TOTALS_SECONDS = 120
+
+
+@login_required
+def all_card_review(request: HttpRequest) -> HttpResponse:
+    """Walk one kind of card over every volume in review 2, a volume at a time.
+
+    With no ``?group=``, the tabs: each kind of card with its open total
+    over every volume waiting for review 2. With one, a redirect to the
+    card review of the oldest volume holding that kind
+    (:func:`scan_card_review` with ``?group=``), past ``?after=`` when
+    the page's Next volume sends it; at the end of the kind, back to the
+    tabs. Staff only.
+
+    :param request: The HTTP request.
+    :return: The tabs, or a redirect to the next volume.
+    """
+    from django.core.cache import cache
+
+    if not request.user.is_staff:
+        messages.error(
+            request, "Only staff can review the cards of every volume."
+        )
+        return redirect("scan_list")
+    group = request.GET.get("group")
+    if group in card_review.GROUPS:
+        after = request.GET.get("after") or ""
+        after_pk = int(after) if after.isdigit() else 0
+        ids = [pk for pk in card_review.queue_scan_ids(group) if pk > after_pk]
+        if ids:
+            return redirect(
+                reverse("scan_card_review", kwargs={"pk": ids[0]})
+                + "?group="
+                + group
+            )
+        messages.success(
+            request, "No volume in review 2 has a card of that kind left."
+        )
+        return redirect("all_card_review")
+    totals = cache.get("card_queue_totals")
+    if totals is None:
+        totals = card_review.queue_totals()
+        cache.set("card_queue_totals", totals, CARD_QUEUE_TOTALS_SECONDS)
+    return render(
+        request,
+        "scanning/all_card_review.html",
+        {"groups": [(g, totals.get(g, 0)) for g in card_review.GROUPS]},
+    )

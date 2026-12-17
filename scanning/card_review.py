@@ -39,6 +39,8 @@ the wrong column.
 
 from __future__ import annotations
 
+from collections.abc import Collection
+
 from blackletter.models import Label
 from blackletter.scanner import label_confidence
 
@@ -567,9 +569,13 @@ def notes_outside_blackout(
     """
     if not rows:
         return []
+    # The pages of the boxes alone: the queue of every volume counts
+    # these over hundreds of volumes (``editorial_cards_by_scan``).
     by_page = {
         entry["page_index"]: entry["rects"]
-        for entry in redactions.visible_by_page(scan)
+        for entry in redactions.visible_by_page(
+            scan, {row.page_index for row in rows}
+        )
     }
     out = []
     for row in rows:
@@ -738,7 +744,7 @@ def attach_others(built: list[dict], scan: Scan) -> None:
         ]
 
 
-def cards(scan: Scan) -> list[dict]:
+def cards(scan: Scan, groups: Collection[str] | None = None) -> list[dict]:
     """Return the cards of a scan, in the order of the page.
 
     The open findings of ``CHECKS`` and the live model rows of
@@ -750,9 +756,20 @@ def cards(scan: Scan) -> list[dict]:
     is not redacted yet (``editorial_card``).
 
     :param scan: The scan.
+    :param groups: The groups to build, or None for all of them: the
+        queue of every volume builds the one it hands out, because a
+        volume's image boxes are fitted one by one (``attach_fits``).
     :returns: The cards.
     :rtype: list[dict]
     """
+    checks, labels = list(CHECKS), list(MODEL_BOXES)
+    if groups is not None:
+        checks = [
+            c for c, kind in CHECKS.items() if KIND_GROUPS[kind] in groups
+        ]
+        labels = [
+            label for label in MODEL_BOXES if MODEL_GROUPS[label] in groups
+        ]
     built: list[dict] = []
     builders = {
         CAPTION: caption_card,
@@ -762,7 +779,7 @@ def cards(scan: Scan) -> list[dict]:
         PICTURE: picture_card,
     }
     issues = Issue.objects.filter(
-        scan=scan, check_name__in=list(CHECKS), dismissal__isnull=True
+        scan=scan, check_name__in=checks, dismissal__isnull=True
     ).order_by("page_number", "pk")
     for issue in issues:
         card = builders[CHECKS[issue.check_name]](issue)
@@ -783,7 +800,7 @@ def cards(scan: Scan) -> list[dict]:
     # was judged, and makes no card.
     rows = list(
         Detection.objects.live()
-        .filter(scan=scan, label__in=list(MODEL_BOXES), decision__isnull=True)
+        .filter(scan=scan, label__in=labels, decision__isnull=True)
         .exclude(model_name=Detection.ModelName.MANUAL)
         .order_by("page_index", "y0", "pk")
     )
@@ -827,3 +844,149 @@ def cards(scan: Scan) -> list[dict]:
     order = {group: i for i, group in enumerate(GROUPS)}
     built.sort(key=lambda c: (order[c["group"]], c["page_index"], c["key"]))
     return built
+
+
+# ---------------------------------------------------------------------------
+# The walk of every volume, one volume at a time (``/scans/all/cards/``)
+# ---------------------------------------------------------------------------
+
+#: The group of each kind of finding card, for the walk: a faint
+#: bracket is judged beside the missed ones, a picture the readers saw
+#: beside the image boxes.
+KIND_GROUPS = {
+    CAPTION: CAPTION,
+    BRACKET: BRACKET,
+    FAINT: BRACKET,
+    TEXT: TEXT,
+    PICTURE: IMAGE,
+}
+
+#: The group of each label of ``MODEL_BOXES``.
+MODEL_GROUPS = {
+    Label.IMAGE.name: IMAGE,
+    Label.EDITORIAL.name: EDITORIAL,
+}
+
+
+def _sources(group: str) -> tuple[list[str], list[str]]:
+    """Return the checks and the model labels whose cards a group holds."""
+    checks = [c for c, kind in CHECKS.items() if KIND_GROUPS[kind] == group]
+    labels = [label for label, g in MODEL_GROUPS.items() if g == group]
+    return checks, labels
+
+
+def _open_findings(checks: list[str]):
+    return Issue.objects.filter(check_name__in=checks, dismissal__isnull=True)
+
+
+def _open_rows(labels: list[str]):
+    # The rows ``cards`` walks: live, of a model, with no decision.
+    return (
+        Detection.objects.live()
+        .filter(label__in=labels, decision__isnull=True)
+        .exclude(model_name=Detection.ModelName.MANUAL)
+    )
+
+
+#: How long the editor's note count of every volume is kept: it reads
+#: the redactions of every page that holds a note box.
+EDITORIAL_COUNT_SECONDS = 300
+
+
+def editorial_cards_by_scan() -> dict[int, int]:
+    """Return the editor's note cards of each volume in review 2.
+
+    The model boxes ``cards`` makes a card of: live, undecided, and
+    outside the head matter's blackout (``notes_outside_blackout``), a
+    box inside it being black either way. Most of a volume's boxes are
+    inside it (174 boxes and 10 cards on scan 3810), so a count of the
+    boxes is no count of the work. Kept for ``EDITORIAL_COUNT_SECONDS``.
+
+    :returns: ``{scan_id: cards}``, the volumes with one or more.
+    """
+    from django.core.cache import cache
+
+    from scanning.models import Status
+
+    cached = cache.get("card_queue_editorial")
+    if cached is not None:
+        return cached
+    by_scan: dict[int, list[Detection]] = {}
+    for row in (
+        _open_rows([Label.EDITORIAL.name])
+        .filter(scan__status=Status.READY_FOR_REDACTION_REVIEW)
+        .order_by("scan_id", "page_index", "y0", "pk")
+    ):
+        by_scan.setdefault(row.scan_id, []).append(row)
+    scans = Scan.objects.only("pk").in_bulk(list(by_scan))
+    counts = {}
+    for pk, rows in by_scan.items():
+        n = len(notes_outside_blackout(scans[pk], rows))
+        if n:
+            counts[pk] = n
+    cache.set("card_queue_editorial", counts, EDITORIAL_COUNT_SECONDS)
+    return counts
+
+
+def queue_scan_ids(group: str) -> list[int]:
+    """Return the volumes in review 2 with a card of ``group``, oldest first.
+
+    :param group: One of ``GROUPS``.
+    :returns: Scan ids, in pk order.
+    """
+    from django.db.models import Exists, OuterRef, Q
+
+    from scanning.models import Status
+
+    if group == EDITORIAL:
+        # A volume whose note boxes are all inside the blackout makes
+        # no card, so the walk takes the volumes that make one.
+        return sorted(editorial_cards_by_scan())
+    checks, labels = _sources(group)
+    work = Q()
+    if checks:
+        work |= Q(Exists(_open_findings(checks).filter(scan=OuterRef("pk"))))
+    if labels:
+        work |= Q(Exists(_open_rows(labels).filter(scan=OuterRef("pk"))))
+    return list(
+        Scan.objects.filter(work, status=Status.READY_FOR_REDACTION_REVIEW)
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
+
+
+def queue_totals() -> dict[str, int]:
+    """Return how many cards of each group wait, over every volume.
+
+    The findings are counted exactly, and so are the editor's notes
+    (``editorial_cards_by_scan``); the image boxes count every live,
+    undecided model row, each of which makes a card.
+
+    :returns: ``{group: count}`` in ``GROUPS`` order.
+    """
+    from django.db.models import Count
+
+    from scanning.models import Status
+
+    ready = {"scan__status": Status.READY_FOR_REDACTION_REVIEW}
+    by_check = dict(
+        _open_findings(list(CHECKS))
+        .filter(**ready)
+        .order_by()
+        .values_list("check_name")
+        .annotate(n=Count("pk"))
+    )
+    by_label = dict(
+        _open_rows([Label.IMAGE.name])
+        .filter(**ready)
+        .order_by()
+        .values_list("label")
+        .annotate(n=Count("pk"))
+    )
+    totals = dict.fromkeys(GROUPS, 0)
+    for check, n in by_check.items():
+        totals[KIND_GROUPS[CHECKS[check]]] += n
+    for label, n in by_label.items():
+        totals[MODEL_GROUPS[label]] += n
+    totals[EDITORIAL] = sum(editorial_cards_by_scan().values())
+    return totals

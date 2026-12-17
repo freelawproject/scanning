@@ -26,7 +26,8 @@ from scanning.tests.test_views import ScanningTestCase
 
 APP = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = APP / "static" / "scanning" / "card_review.js"
-TEMPLATE = APP / "templates" / "scanning" / "scan_card_review.html"
+# The sections live in the include both card pages share.
+TEMPLATE = APP / "templates" / "scanning" / "_card_review_sections.html"
 
 
 def finding(
@@ -574,6 +575,21 @@ class TestThePageFollowsTheGroups(ScanningTestCase):
         self.assertIn("var writes = Promise.resolve();", source)
         self.assertIn("writes.then(send, send)", source)
 
+    def test_return_adds_a_drawn_box_before_the_form_field_rule(self):
+        """A box just drawn waits in its label menu: Return presses its
+        Add and Esc its Cancel, wherever the focus is, so the select the
+        menu focuses and an Add button reached by Tab both add the box
+        and never answer the card. The menu's keys come before the rule
+        that leaves a form field's keys alone."""
+        source = SCRIPT.read_text()
+        self.assertIn("add.dataset.role = 'draw-add';", source)
+        self.assertIn("cancel.dataset.role = 'draw-cancel';", source)
+        handler = source[source.index("function onKey(event)") :]
+        self.assertLess(
+            handler.index("'.cr-draw-popup'"),
+            handler.index("INPUT|TEXTAREA|SELECT"),
+        )
+
     def test_the_script_lists_the_groups(self):
         source = SCRIPT.read_text()
         match = re.search(r"var GROUPS = \[([^\]]*)\];", source)
@@ -710,3 +726,180 @@ class TestTheEndpoints(ScanningTestCase):
         answer = self._post("restore_detection", {"detection_id": row.pk})
         self.assertEqual(answer.status_code, 200)
         self.assertEqual(answer.json()["restored"], 0)
+
+
+class TestTheWalkOfEveryVolume(ScanningTestCase):
+    """``/scans/all/cards/``: one kind of card over every volume in
+    review 2, a volume at a time, on the card review of each."""
+
+    BRACKET = {
+        "bbox": [200.0, 1000.0, 800.0, 1400.0],
+        "guess": [236.0, 1000.0, 290.0, 1033.0],
+    }
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        # The editor's note count is kept in the cache, which outlives
+        # a test.
+        cache.clear()
+        self.first = make_scan()
+        self.second = make_scan()
+        finding(self.first, CheckName.MISSING_HEADNOTE_BRACKET, self.BRACKET)
+        finding(
+            self.second,
+            CheckName.MISSING_HEADNOTE_BRACKET,
+            self.BRACKET,
+            page_index=1,
+        )
+        finding(
+            self.second,
+            CheckName.UNBOXED_PICTURE,
+            {"bbox": [100.0, 100.0, 900.0, 900.0], "readers": ["surya"]},
+        )
+
+    def _review(self, scan, group):
+        return reverse("scan_card_review", kwargs={"pk": scan.pk}) + (
+            f"?group={group}"
+        )
+
+    def test_the_volumes_with_a_card_of_the_group(self):
+        self.assertEqual(
+            card_review.queue_scan_ids(card_review.BRACKET),
+            [self.first.pk, self.second.pk],
+        )
+        self.assertEqual(card_review.queue_scan_ids(card_review.CAPTION), [])
+
+    def test_the_totals_count_each_group(self):
+        totals = card_review.queue_totals()
+
+        self.assertEqual(totals[card_review.BRACKET], 2)
+        self.assertEqual(totals[card_review.IMAGE], 1)
+        self.assertEqual(totals[card_review.CAPTION], 0)
+
+    def test_a_note_box_inside_the_blackout_makes_no_count(self):
+        """174 boxes made 10 cards on scan 3810: the rest were inside the
+        head matter's blackout, black either way."""
+        make_detection(self.first, "EDITORIAL", label_id=int(Label.EDITORIAL))
+        make_detection(
+            self.second,
+            "EDITORIAL",
+            label_id=int(Label.EDITORIAL),
+            y0=1000.0,
+            y1=1100.0,
+        )
+        # The head matter's black box over the first volume's note.
+        make_redaction(self.first, x0=0.0, y0=0.0, x1=600.0, y1=300.0)
+
+        self.assertEqual(
+            card_review.editorial_cards_by_scan(), {self.second.pk: 1}
+        )
+        self.assertEqual(card_review.queue_totals()[card_review.EDITORIAL], 1)
+        self.assertEqual(
+            card_review.queue_scan_ids(card_review.EDITORIAL),
+            [self.second.pk],
+        )
+
+    def test_the_tabs_are_for_staff(self):
+        self.client.force_login(self.make_user())
+
+        response = self.client.get(reverse("all_card_review"))
+
+        self.assertRedirects(response, reverse("scan_list"))
+
+    def test_the_tabs_show_each_kind_and_its_total(self):
+        self.client.force_login(self.make_staff_user())
+
+        response = self.client.get(reverse("all_card_review"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(("bracket", 2), response.context["groups"])
+        self.assertContains(response, "Headnote brackets")
+
+    def test_a_kind_opens_the_oldest_volume_and_next_goes_on(self):
+        self.client.force_login(self.make_staff_user())
+        url = reverse("all_card_review")
+
+        first = self.client.get(url, {"group": "bracket"})
+        second = self.client.get(
+            url, {"group": "bracket", "after": self.first.pk}
+        )
+        done = self.client.get(
+            url, {"group": "bracket", "after": self.second.pk}
+        )
+
+        self.assertRedirects(
+            first,
+            self._review(self.first, "bracket"),
+            fetch_redirect_response=False,
+        )
+        self.assertRedirects(
+            second,
+            self._review(self.second, "bracket"),
+            fetch_redirect_response=False,
+        )
+        self.assertRedirects(done, url)
+
+    def test_the_review_of_one_kind_shows_its_section_and_the_next(self):
+        self.client.force_login(self.make_staff_user())
+
+        response = self.client.get(self._review(self.first, "bracket"))
+
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode()
+        self.assertIn('data-group="bracket"', html)
+        self.assertNotIn('data-group="image"', html)
+        self.assertEqual(response.context["walk"]["left"], 1)
+        self.assertIn("Next volume", html)
+        self.assertEqual(
+            response.context["config"]["cards_url"],
+            reverse("scan_review_cards", kwargs={"pk": self.first.pk})
+            + "?group=bracket",
+        )
+
+    def test_the_review_of_one_kind_names_the_next_volume_itself(self):
+        """Next volume, and the page going on by itself, open the next
+        volume's page directly; the last one sends back to the tabs."""
+        self.client.force_login(self.make_staff_user())
+
+        first = self.client.get(self._review(self.first, "bracket"))
+        last = self.client.get(self._review(self.second, "bracket"))
+
+        self.assertEqual(
+            first.context["config"]["next_url"],
+            self._review(self.second, "bracket"),
+        )
+        self.assertEqual(
+            last.context["config"]["next_url"], reverse("all_card_review")
+        )
+        self.assertIsNone(last.context["config"]["next_pdf_url"])
+
+    def test_the_script_goes_on_and_fetches_the_next_copy(self):
+        source = SCRIPT.read_text()
+        self.assertIn("function maybeAdvance()", source)
+        self.assertIn("window.location.href = cfg.next_url", source)
+        self.assertIn("function prefetchNext()", source)
+
+    def test_the_review_of_a_volume_keeps_every_section(self):
+        self.client.force_login(self.make_user())
+
+        response = self.client.get(
+            reverse("scan_card_review", kwargs={"pk": self.second.pk})
+        )
+
+        self.assertContains(response, 'data-group="image"')
+        self.assertContains(response, 'data-group="bracket"')
+        self.assertIsNone(response.context["walk"])
+
+    def test_the_list_of_one_kind_holds_that_kind_alone(self):
+        self.client.force_login(self.make_user())
+        url = reverse("scan_review_cards", kwargs={"pk": self.second.pk})
+
+        every = self.client.get(url).json()["cards"]
+        brackets = self.client.get(url, {"group": "bracket"}).json()["cards"]
+
+        self.assertEqual(
+            sorted({c["group"] for c in every}),
+            [card_review.BRACKET, card_review.IMAGE],
+        )
+        self.assertEqual({c["group"] for c in brackets}, {card_review.BRACKET})

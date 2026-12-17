@@ -1174,6 +1174,10 @@ class CheckName(models.TextChoices):
         "unboxed_picture",
         "Picture or table in no image box",
     )
+    IMAGE_OVER_BOUNDARY = (
+        "image_over_boundary",
+        "Image box over a key icon or a caption",
+    )
     STALE_DETECTION_EDIT = (
         "stale_detection_edit",
         "Detection decision not applied",
@@ -1249,6 +1253,7 @@ REVIEW2_CHECKS = STALE_REVIEW2_CHECKS | frozenset(
         CheckName.UNDETECTED_TEXT,
         CheckName.REDACTION_CUTS_TEXT,
         CheckName.UNBOXED_PICTURE,
+        CheckName.IMAGE_OVER_BOUNDARY,
     }
 )
 
@@ -1521,13 +1526,15 @@ class Detection(AbstractDateTimeModel):
         say which family found it is read with the legacy gates. The
         row's ``found_by`` carries the same fact per detection, and
         ``blackletter.bl_warm.rows_are_bl_warm`` is the one reader of
-        it.
+        it. ``BL_HEIN`` is the same family read with the weight trained
+        on Hein's bitonal pages (#633), and takes the same gates.
         """
 
         SMALL = "small", "Small"
         MEDIUM = "medium", "Medium"
         LARGE = "large", "Large"
         BL_WARM = "bl_warm", "bl-warm"
+        BL_HEIN = "bl_hein", "bl-hein"
         MANUAL = "manual", "Manual"
 
     page_index = models.PositiveIntegerField(db_index=True)
@@ -2837,6 +2844,10 @@ class OpinionCheck(models.TextChoices):
         "An engine read a footnote no detection covers",
     )
     BLOCKQUOTE_LIST = "blockquote_list", "A blockquote may be a list"
+    SYLLABUS_UNSURE = (
+        "syllabus_unsure",
+        "The syllabus box and the syllabus heading disagree",
+    )
     PAGE_GAP = "page_gap", "A gap in the printed page numbers"
     STALE_PAGE_NUMBER = "stale_page_number", "The printed number changed"
     ORPHANED_OPINION = "orphaned_opinion", "No boundary matches this opinion"
@@ -2853,6 +2864,12 @@ class OpinionCheck(models.TextChoices):
     # ``FIGURE_ONE_ENGINE`` has no writer since the pictures are review
     # 2's boxes, and the ensemble's rebuild deletes its rows.
     FIGURE_TO_CHECK = "figure_to_check", "A picture to check"
+    # The first page holds footnotes of the opinion before, which the
+    # approved text leaves out (``paragraphs.foreign_footnotes``, #457).
+    FOREIGN_FOOTNOTES = (
+        "foreign_footnotes",
+        "Footnotes of the opinion before are left out",
+    )
 
 
 #: The checks a curator may dismiss. The two stale checks are facts
@@ -3924,6 +3941,154 @@ class OpinionEdit(AbstractDateTimeModel):
         return (
             f"{self.kind} edit on {self.opinion} page {self.page_in_opinion}"
         )
+
+
+class OpinionCard(AbstractDateTimeModel):
+    """One blocking card of the text review, as a row.
+
+    The cards of ``blocking_review.group_cards``, written by the
+    ensemble build (``opinion_cards.sync``) beside the findings: one row
+    per word no two engines agree on, per block one engine alone read,
+    per block too garbled for a card per word. Each carries its reason
+    (``blocking_types``), so the cards can be handed out and walked by
+    reason across the corpus without a read of any document.
+
+    **An answer is stored, not applied.** A volunteer picks a reading
+    or types the text, and the row keeps it; ``opinion_cards.apply``
+    writes the answers later as the review page's own text edits
+    (``OpinionEdit``), the one writer of the text, and dismisses a
+    page's finding whose every card was kept as shown.
+
+    **The address is the key**, never a group id: the page, a copy of
+    the block's box and the word's base position (``key``). Every build
+    writes the rows again by that key, so an answer outlives a rerun; a
+    card the engines now agree on goes, and an answered card whose
+    readings moved is ``STALE``, its answer kept for a new look.
+    """
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        ANSWERED = "answered", "Answered"
+        STALE = "stale", "Needs a new answer"
+        APPLIED = "applied", "Applied"
+        FLAGGED = "flagged", "Set aside"
+
+    class Action(models.TextChoices):
+        TEXT = "text", "Words for the place"
+        DROP = "drop", "Not text: take the block out"
+
+    class Flag(models.TextChoices):
+        RESCAN = "rescan", "Bad scan: rescan asked for"
+        REDACTION = "redaction", "Redaction wrong: fix in review 2"
+
+    opinion = models.ForeignKey(
+        Opinion,
+        on_delete=models.CASCADE,
+        related_name="cards",
+    )
+    page_in_opinion = models.PositiveSmallIntegerField()
+    key = models.CharField(
+        max_length=200,
+        help_text="The address: page, block box, kind and base position.",
+    )
+    check_name = models.CharField(
+        max_length=50,
+        choices=OpinionCheck.choices,
+        help_text="The finding of the page the card answers.",
+    )
+    kind = models.CharField(max_length=10)
+    reason = models.CharField(max_length=32, db_index=True)
+    minor = models.BooleanField(
+        default=False,
+        help_text=(
+            "The card needs no person: a minor reason, and the text holds "
+            "one of the agreeing readings (blocking_types.settles_minor). "
+            "The next build makes its block a warning."
+        ),
+    )
+    card = models.JSONField(
+        help_text=(
+            "The card as the review shows it: the block text, the "
+            "word's offsets, each engine's reading, the crop."
+        ),
+    )
+    status = models.CharField(
+        max_length=10, choices=Status.choices, default=Status.OPEN
+    )
+    answer = models.TextField(
+        null=True,
+        blank=True,
+        help_text="The words chosen for the card; null while unanswered.",
+    )
+    action = models.CharField(
+        max_length=10,
+        choices=Action.choices,
+        default=Action.TEXT,
+        help_text="What the apply writes: the answer's words, or a drop.",
+    )
+    flag = models.CharField(
+        max_length=10,
+        choices=Flag.choices,
+        blank=True,
+        default="",
+        help_text="Why a set-aside card waits on staff, not a volunteer.",
+    )
+    repair = models.ForeignKey(
+        "PageRepairRequest",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="cards",
+        help_text="The rescan request a flag filed in the repair queue.",
+    )
+    answered_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="answered_cards",
+    )
+    answered_at = models.DateTimeField(null=True, blank=True)
+    assigned_to = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="assigned_cards",
+    )
+    edit = models.ForeignKey(
+        OpinionEdit,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="cards",
+        help_text="The text edit the apply wrote for the answer.",
+    )
+    applied_at = models.DateTimeField(null=True, blank=True)
+    note = models.TextField(
+        blank=True,
+        default="",
+        help_text="Why the card needs a new answer, or what the apply did.",
+    )
+
+    class Meta:
+        ordering = ["opinion_id", "page_in_opinion", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["opinion", "key"], name="uniq_opinion_card_key"
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["reason", "status"], name="idx_opinion_card_reason"
+            ),
+            models.Index(
+                fields=["opinion", "status"], name="idx_opinion_card_status"
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.reason} card on {self.opinion}"
 
 
 class PageEdit(AbstractDateTimeModel):
@@ -5533,3 +5698,57 @@ class ExternalJob(AbstractDateTimeModel):
             f"{target} {self.stage}/{self.engine}{shard} "
             f"({self.get_status_display()})"
         )
+
+
+def _invite_token() -> str:
+    """A random, URL-safe token for a volunteer's sign-up link."""
+    import secrets
+
+    return secrets.token_urlsafe(32)
+
+
+class VolunteerInvite(AbstractDateTimeModel):
+    """One approved volunteer's one-time sign-up link.
+
+    Staff add an email in the admin and send the link it shows themselves;
+    the portal sends no mail. The link opens the sign-up page
+    (``views_cards.volunteer_signup``), where the person picks a username
+    and a password and joins the volunteers group. It works once: the
+    account it made is kept on the row, and ``used_at`` is stamped.
+    """
+
+    email = models.EmailField(
+        unique=True, help_text="The address the link was sent to."
+    )
+    token = models.CharField(
+        max_length=64,
+        unique=True,
+        default=_invite_token,
+        editable=False,
+        help_text="The secret part of the sign-up link.",
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="volunteer_invites_sent",
+        help_text="The staff member who added the invite.",
+    )
+    used_at = models.DateTimeField(
+        null=True, blank=True, help_text="When the account was made."
+    )
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="volunteer_invite",
+        help_text="The account the link made.",
+    )
+
+    class Meta:
+        ordering = ["-date_created"]
+
+    def __str__(self) -> str:
+        return self.email

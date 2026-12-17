@@ -42,6 +42,10 @@
     /** A box a person moved and has not saved, by card key, so a
      *  reload of the cards keeps it. */
     var drafts = {};
+    /** The Refine option a card is showing, by card key, beside its draft box:
+     *  the option's index, the split's other boxes and the text it boxes, so a
+     *  reload of the cards draws the option whole and not its first box alone. */
+    var refineDrafts = {};
     /** The cards a bulk answer has queued and not written yet, by card
      *  key: their own buttons, keys, nudge, open and skip refuse them,
      *  so no card is written twice and no node the bulk writes to is
@@ -201,6 +205,12 @@
     /** Draw the crop of a card: the page rendered at the scale of the
      *  image space the box lives in, offset so the canvas holds the
      *  crop alone. */
+    /** The crops draw one at a time, in the order they came into
+     *  view: each render decodes its page's whole scan image, and
+     *  dozens started at once by a quick scroll ran the tab out of
+     *  memory ("Out of memory", 2026-11-19). */
+    var renders = Promise.resolve();
+
     function drawCrop(card, wrap) {
         var canvas = wrap.querySelector('canvas');
         if (!canvas || canvas.dataset.drawn) { return; }
@@ -209,14 +219,25 @@
         getPdf().then(function (doc) {
             return doc.getPage(card.page_index + 1);
         }).then(function (page) {
-            var base = page.getViewport({ scale: 1 });
-            var scale = card.img_width / base.width * DPR;
-            var viewport = page.getViewport({
-                scale: scale, offsetX: -crop[0] * DPR, offsetY: -crop[1] * DPR
+            var turn = renders.then(function () {
+                // Scrolled past before its turn: its canvas was given back.
+                if (!canvas.isConnected) { return null; }
+                var base = page.getViewport({ scale: 1 });
+                var scale = card.img_width / base.width * DPR;
+                var viewport = page.getViewport({
+                    scale: scale, offsetX: -crop[0] * DPR, offsetY: -crop[1] * DPR
+                });
+                canvas.width = Math.ceil((crop[2] - crop[0]) * DPR);
+                canvas.height = Math.ceil((crop[3] - crop[1]) * DPR);
+                return page.render({ canvasContext: canvas.getContext('2d'), viewport: viewport }).promise;
+            }).then(function () {
+                // The decoded scan image goes once the crop is drawn:
+                // pdf.js keeps every page's otherwise.
+                page.cleanup();
             });
-            canvas.width = Math.ceil((crop[2] - crop[0]) * DPR);
-            canvas.height = Math.ceil((crop[3] - crop[1]) * DPR);
-            return page.render({ canvasContext: canvas.getContext('2d'), viewport: viewport }).promise;
+            // A failed render ends its turn and never the line.
+            renders = turn.catch(function () {});
+            return turn;
         }).catch(function (error) {
             wrap.replaceChildren(note('The scan did not load: ' + (error && error.message), 'error'));
         });
@@ -257,6 +278,14 @@
         var primary = node.querySelector('[data-role="primary"]');
         var reset = node.querySelector('[data-role="reset"]');
         var verbs = MODEL_VERBS[card.kind];
+        if ((card.split || []).length || (card.fill || []).length) {
+            // A split or a fill is pending: the button still saves all of
+            // it, so it says so, and Reset stays to take the option back.
+            if (primary) { primary.textContent = saveLabel(card); }
+            if (reset) { reset.hidden = false; }
+            drafts[card.key] = card.box.slice();
+            return;
+        }
         if (primary && verbs) {
             primary.textContent = moved(card) ? verbs.move : verbs.keep;
         }
@@ -428,6 +457,8 @@
         popup.appendChild(select);
         var add = el('button', 'btn-primary text-xs', 'Add');
         add.type = 'button';
+        add.dataset.role = 'draw-add';
+        add.title = 'Key: Return';
         add.addEventListener('click', function () {
             add.disabled = true;
             var option = select.options[select.selectedIndex];
@@ -436,6 +467,8 @@
         popup.appendChild(add);
         var cancel = el('button', 'btn-outline text-xs', 'Cancel');
         cancel.type = 'button';
+        cancel.dataset.role = 'draw-cancel';
+        cancel.title = 'Key: Esc';
         cancel.addEventListener('click', function () { band.remove(); popup.remove(); });
         popup.appendChild(cancel);
         var crop = cropOf(card);
@@ -618,35 +651,49 @@
         }
         var verbs = MODEL_VERBS[card.kind];
         if (verbs) {
-            var primary = button(moved(card) ? verbs.move : verbs.keep, 'enter', 'btn-primary text-xs', function (btn) {
+            var extras = (card.split || []).length + (card.fill || []).length;
+            var splitting = extras > 0;
+            var primary = button(splitting ? saveLabel(card) : (moved(card) ? verbs.move : verbs.keep), 'enter', 'btn-primary text-xs', function (btn) {
                 btn.disabled = true;
-                if (moved(card)) { resize(card, node); } else { keep(card, node); }
+                if (splitting) { saveSplit(card, node); } else if (moved(card)) { resize(card, node); } else { keep(card, node); }
             });
             primary.dataset.role = 'primary';
             foot.appendChild(primary);
             var reset = button('Reset', 'r', 'btn-ghost text-xs', function () {
                 card.box = card.original.slice();
-                placeBox(card, node.querySelector('.cr-box'));
-                markMoved(card, node);
+                card.split = null;
+                card.fill = null;
+                delete card.refineIdx;
+                delete drafts[card.key];
+                delete refineDrafts[card.key];
+                replace(card, node);
             });
             reset.dataset.role = 'reset';
-            reset.hidden = !moved(card);
+            reset.hidden = !moved(card) && !splitting;
             foot.appendChild(reset);
             if (card.kind === 'image' && card.fit && card.fit.box) {
-                // The readers' box for a picture the model boxed
-                // loosely: one click moves the card's box to theirs,
-                // handles and all, so the curator adjusts it if need
-                // be and saves it with Save size (Reset puts the
-                // model's box back). Hovering the button draws their
-                // box on the crop first, so the eye checks it before
-                // the click.
-                var refine = button('Refine image box', 'n', 'btn-primary text-xs', function () {
+                // The readers' boxes for a picture the model boxed
+                // loosely. Each press moves the card to the next option
+                // the server offers (``pictures.refine_options``): the
+                // readers' box, the box with its caption, and one box
+                // per picture when they see two or more. A split's other
+                // boxes are drawn dashed; the primary button saves them
+                // all, Reset puts the model's box back. Hovering draws
+                // the next option first, so the eye checks it before the
+                // click.
+                var options = refineOptions(card);
+                var next = options[((card.refineIdx === undefined ? -1 : card.refineIdx) + 1) % options.length];
+                var refine = button(card.refineIdx === undefined ? 'Refine image box' : 'Next: ' + next.label, 'n', 'btn-primary text-xs', function () {
                     hideFit(node);
                     refineBox(card, node);
                 });
-                refine.addEventListener('mouseenter', function () { showFit(card, node); });
+                refine.dataset.role = 'refine';
+                refine.addEventListener('mouseenter', function () { showFit(card, node, next); });
                 refine.addEventListener('mouseleave', function () { hideFit(node); });
                 foot.appendChild(refine);
+                if (card.refineIdx !== undefined) {
+                    foot.appendChild(el('span', 'text-xs text-gray-500', 'showing: ' + options[card.refineIdx].label));
+                }
             }
             foot.appendChild(button(verbs.out, 'x', 'btn-outline text-xs', function (btn) {
                 btn.disabled = true;
@@ -767,6 +814,7 @@
         wrap.appendChild(blankCanvas(card));
         node.appendChild(wrap);
         boxLayer(card, wrap, node, Boolean(answer) || Boolean(skipped[card.key]) || Boolean(pending[card.key]));
+        if ((card.split || card.fill) && !answer) { drawSplit(card, node); }
         node.appendChild(note(card.message));
         node.appendChild(footer(card, node));
         node.addEventListener('mousedown', function () { setActive(node); });
@@ -923,31 +971,135 @@
         });
     }
 
-    /** Draw the readers' box on the crop, dashed and tagged, while the
+    /** The options Refine cycles through, the server's (``fit.options``),
+     *  or the readers' box alone from a server that sends none. */
+    function refineOptions(card) {
+        var opts = (card.fit && card.fit.options) || [];
+        return opts.length ? opts : [{ label: "Refine to the readers' box", boxes: [card.fit.box] }];
+    }
+
+    /** Draw an option's boxes on the crop, dashed and tagged, while the
      *  pointer is on Refine image box. */
-    function showFit(card, node) {
+    function showFit(card, node, option) {
         var layer = node.querySelector('.cr-layer');
         if (!layer || layer.querySelector('.cr-fit')) { return; }
-        var ghost = el('div', 'cr-fit');
-        ghost.appendChild(el('span', 'cr-other-tag', "image (the readers' box)"));
-        layer.appendChild(ghost);
-        placeBox(card, ghost, card.fit.box);
+        option = option || refineOptions(card)[0];
+        option.boxes.forEach(function (b, i) {
+            var ghost = el('div', 'cr-fit');
+            ghost.appendChild(el('span', 'cr-other-tag', option.boxes.length > 1 ? 'image ' + (i + 1) + ' of ' + option.boxes.length : "image (the readers' box)"));
+            layer.appendChild(ghost);
+            placeBox(card, ghost, b);
+        });
+        drawFill(card, layer, option.fill || [], 'cr-fit');
+    }
+
+    /** Draw the text an option leaves in no box, dashed, each block tagged
+     *  with the box it gets: "text column" or "footnote". */
+    function drawFill(card, layer, fill, cls) {
+        fill.forEach(function (f) {
+            var ghost = el('div', cls + ' cr-fill');
+            ghost.appendChild(el('span', 'cr-other-tag', f.label === 'FOOTNOTES' ? 'footnote' : 'text column'));
+            layer.appendChild(ghost);
+            placeBox(card, ghost, f.box);
+        });
     }
 
     function hideFit(node) {
-        node.querySelectorAll('.cr-fit').forEach(function (ghost) { ghost.remove(); });
+        // The hover's own boxes only: a split's chosen boxes stay drawn.
+        node.querySelectorAll('.cr-fit:not(.cr-split)').forEach(function (ghost) { ghost.remove(); });
     }
 
-    /** Move the card's box to the readers' box (``card.fit``). Nothing
-     *  is written: the box is now a moved box, so the primary button
-     *  reads Save size and writes it through the resize endpoint, Reset
-     *  puts the model's box back, and the handles let the curator
-     *  adjust it first. */
+    /** Draw the other boxes of a split, dashed, beside the card's own. */
+    function drawSplit(card, node) {
+        var layer = node.querySelector('.cr-layer');
+        if (!layer) { return; }
+        layer.querySelectorAll('.cr-split').forEach(function (g) { g.remove(); });
+        drawFill(card, layer, card.fill || [], 'cr-fit cr-split');
+        (card.split || []).forEach(function (b, i) {
+            var ghost = el('div', 'cr-fit cr-split');
+            ghost.appendChild(el('span', 'cr-other-tag', 'image ' + (i + 2) + ' of ' + (card.split.length + 1)));
+            layer.appendChild(ghost);
+            placeBox(card, ghost, b);
+        });
+    }
+
+    /** Move the card to the next option. Nothing is written: the first
+     *  box becomes the card's own (handles and all), the others of a
+     *  split are drawn beside it, and the primary button saves them. */
     function refineBox(card, node) {
-        card.box = card.fit.box.slice();
+        var options = refineOptions(card);
+        card.refineIdx = card.refineIdx === undefined ? 0 : (card.refineIdx + 1) % options.length;
+        var boxes = options[card.refineIdx].boxes;
+        card.box = boxes[0].slice();
+        card.split = boxes.length > 1 ? boxes.slice(1).map(function (b) { return b.slice(); }) : null;
+        card.fill = (options[card.refineIdx].fill || []).map(function (f) { return { label: f.label, box: f.box.slice() }; });
         drafts[card.key] = card.box.slice();
-        placeBox(card, node.querySelector('.cr-box'));
-        markMoved(card, node);
+        refineDrafts[card.key] = { idx: card.refineIdx, split: card.split, fill: card.fill };
+        replace(card, node);
+    }
+
+    /** "Save 2 image boxes + 1 text box": what the primary button writes. */
+    function saveLabel(card) {
+        var images = 1 + (card.split || []).length;
+        var fill = card.fill || [];
+        var text = fill.filter(function (f) { return f.label !== 'FOOTNOTES'; }).length;
+        var notes = fill.length - text;
+        var parts = [images + ' image box' + (images > 1 ? 'es' : '')];
+        if (text) { parts.push(text + ' text column box' + (text > 1 ? 'es' : '')); }
+        if (notes) { parts.push(notes + ' footnote box' + (notes > 1 ? 'es' : '')); }
+        return 'Save ' + parts.join(' + ');
+    }
+
+    /** Save a split: the model's box resized to the first picture, then
+     *  an image box added for each other one, one after the next. The
+     *  card's Undo takes back every box it wrote, the resize last, which
+     *  gives the model's box back. */
+    function saveSplit(card, node) {
+        function live() { return root.querySelector('.bk-card[data-key="' + card.key + '"]') || node; }
+        var undos = [];
+        var extra = (card.split || []).map(function (b) { return { label: card.label, labelId: card.label_id, box: b }; })
+            .concat((card.fill || []).map(function (f) {
+                var l = labelNamed(f.label);
+                return l ? { label: l.name, labelId: l.id, box: f.box } : null;
+            }).filter(Boolean));
+        function fail(answer) {
+            delete pending[card.key];
+            toast(failed(answer), 'error');
+            if (undos.length) { answers[card.key] = { label: 'split saved in part', undo: undos }; history.push(card.key); }
+            replace(card, live());
+        }
+        postJson(cfg.urls.update_detection, { detection_id: card.detection_id, new_bbox: card.box }).then(function (answer) {
+            if (!answer.ok || !answer.data || answer.data.status !== 'ok') { return fail(answer); }
+            undos.push({ url: cfg.urls.delete_detection, body: { detection_id: answer.data.detection_id } });
+            var chain = Promise.resolve(true);
+            extra.forEach(function (x) {
+                chain = chain.then(function (ok) {
+                    if (!ok) { return false; }
+                    return postJson(cfg.urls.add_single_detection, {
+                        page_index: card.page_index, label: x.label, label_id: x.labelId,
+                        confidence: 1.0, bbox: x.box, img_width: card.img_width, img_height: card.img_height
+                    }).then(function (added) {
+                        if (!added.ok || !added.data || added.data.status !== 'ok') { fail(added); return false; }
+                        undos.unshift({ url: cfg.urls.delete_detection, body: { detection_id: added.data.detection_id } });
+                        return true;
+                    });
+                });
+            });
+            return chain.then(function (ok) {
+                if (!ok) { return; }
+                delete pending[card.key];
+                answers[card.key] = { label: saveLabel(card).replace('Save', 'saved'), undo: undos };
+                history.push(card.key);
+                delete drafts[card.key];
+                delete refineDrafts[card.key];
+                card.split = null;
+                card.fill = null;
+                replace(card, live());
+            });
+        }).catch(function (error) {
+            toast('The request failed: ' + error.message, 'error');
+            replace(card, live());
+        });
     }
 
     function resize(card, node) {
@@ -1134,7 +1286,15 @@
     function undo(card, node) {
         var answer = answers[card.key];
         if (!answer) { return; }
-        postJson(answer.undo.url, answer.undo.body).then(function (reply) {
+        var steps = Array.isArray(answer.undo) ? answer.undo : [answer.undo];
+        var chain = Promise.resolve({ ok: true, data: { status: 'ok' } });
+        steps.forEach(function (step) {
+            chain = chain.then(function (prev) {
+                if (!prev.ok || !prev.data || prev.data.status !== 'ok') { return prev; }
+                return postJson(step.url, step.body);
+            });
+        });
+        chain.then(function (reply) {
             if (!reply.ok || !reply.data || reply.data.status !== 'ok') {
                 toast(failed(reply), 'error');
                 replace(card, node);
@@ -1156,6 +1316,55 @@
     }
 
     // ── the page ─────────────────────────────────────────────────────
+    // ── the walk of every volume (?group=) ──────────────────────────
+    /** Seconds between the last answer and the next volume. */
+    var ADVANCE_SECONDS = 3;
+    var advanceTimer = null;
+    /** Stay here was pressed: no more going on by itself. */
+    var stayed = false;
+
+    function cancelAdvance() {
+        if (advanceTimer) { clearTimeout(advanceTimer); advanceTimer = null; }
+        var line = root.querySelector('[data-role="advance-note"]');
+        if (line) { line.replaceChildren(); }
+    }
+
+    /** Every card answered or skipped, and no write in flight: the next
+     *  volume opens after a moment, which an Undo or Stay here stops. */
+    function maybeAdvance() {
+        var line = root.querySelector('[data-role="advance-note"]');
+        if (!cfg.next_url || !line || stayed || bulkRunning) { return; }
+        var open = cards.filter(function (card) {
+            return pending[card.key] || (!answers[card.key] && !skipped[card.key]);
+        });
+        if (open.length) { cancelAdvance(); return; }
+        if (advanceTimer) { return; }
+        line.replaceChildren(el('span', null, 'Every card answered: the next volume opens in ' + ADVANCE_SECONDS + ' s. '));
+        var stay = el('button', 'btn-outline text-xs', 'Stay here');
+        stay.type = 'button';
+        stay.addEventListener('click', function () { stayed = true; cancelAdvance(); });
+        line.appendChild(stay);
+        advanceTimer = setTimeout(function () {
+            // The last answer's write, and its rebuild, land first.
+            writes.then(function () { window.location.href = cfg.next_url; });
+        }, ADVANCE_SECONDS * 1000);
+    }
+
+    /** The next volume's copy, fetched once this page's own is in: the
+     *  browser keeps it (its address names its run), so the next page
+     *  draws its crops without the wait. The body is read and let go. */
+    function prefetchNext() {
+        if (!cfg.next_pdf_url || !window.fetch) { return; }
+        fetch(cfg.next_pdf_url, { credentials: 'same-origin' }).then(function (response) {
+            if (!response.ok || !response.body) { return null; }
+            var reader = response.body.getReader();
+            function drain() {
+                return reader.read().then(function (part) { if (!part.done) { return drain(); } return null; });
+            }
+            return drain();
+        }).catch(function () {});
+    }
+
     function countAll() {
         var keys = {};
         cards.forEach(function (card) { keys[card.key] = true; });
@@ -1172,11 +1381,14 @@
             });
         }
         refreshUndoEdit();
+        maybeAdvance();
     }
 
     function render() {
         GROUPS.forEach(function (group) {
             var section = root.querySelector('[data-group="' + group + '"]');
+            // A page of one kind of card (?group=) holds that section alone.
+            if (!section) { return; }
             var list = cards.filter(function (card) { return card.group === group; });
             section.querySelector('[data-role="count"]').textContent = String(list.length);
             var holder = section.querySelector('[data-role="cards"]');
@@ -1187,6 +1399,12 @@
                 card.total = list.length;
                 card.original = card.box ? card.box.slice() : null;
                 if (card.box && drafts[card.key] && !answers[card.key]) { card.box = drafts[card.key].slice(); }
+                var refined = refineDrafts[card.key];
+                if (refined && !answers[card.key]) {
+                    card.refineIdx = refined.idx;
+                    card.split = refined.split;
+                    card.fill = refined.fill;
+                }
                 holder.appendChild(cardNode(card));
             });
         });
@@ -1341,8 +1559,23 @@
     }
 
     function onKey(event) {
-        if (event.target && /INPUT|TEXTAREA|SELECT/.test(event.target.tagName)) { return; }
         if (event.metaKey || event.ctrlKey || event.altKey) { return; }
+        // A box just drawn waits for its label: Return adds it with the
+        // label the menu shows, Esc throws it away. The menu's own select
+        // holds the focus then, so this comes before the rule that leaves
+        // every key in a form field alone; without it Return did nothing
+        // there, and once the focus had left the menu it answered the card
+        // instead of adding the box.
+        var popup = root.querySelector('.cr-draw-popup');
+        if (popup && (event.key === 'Enter' || event.key === 'Escape')) {
+            var target = popup.querySelector(event.key === 'Enter' ? '[data-role="draw-add"]' : '[data-role="draw-cancel"]');
+            if (target && !target.disabled) {
+                event.preventDefault();
+                target.click();
+                return;
+            }
+        }
+        if (event.target && /INPUT|TEXTAREA|SELECT/.test(event.target.tagName)) { return; }
         var drawing = root.querySelector('.cr-layer.cr-drawing');
         if (drawing && event.key === 'Escape') {
             event.preventDefault();
@@ -1442,6 +1675,11 @@
         });
         load().then(function () {
             if (!activeCard()) { focusNextCard(); }
+            // The next volume's copy once this one's is in, never beside
+            // it: the two would share the line.
+            if (cfg.next_pdf_url) {
+                getPdf().then(function () { setTimeout(prefetchNext, 1000); }, function () {});
+            }
         });
     });
 })();

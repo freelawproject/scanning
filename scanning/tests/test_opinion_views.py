@@ -10,7 +10,7 @@ from unittest.mock import patch
 from blackletter.models import Label
 from django.urls import reverse
 
-from scanning import stats
+from scanning import stats, views
 from scanning.factories import (
     OpinionBoundaryFactory,
     OpinionFactory,
@@ -183,6 +183,190 @@ class TestOpinionList(ScanningTestCase):
         self.assertIn(self.opinion, rows)
         self.assertNotIn(other, rows)
 
+    def test_the_pictures_filter_keeps_the_texts_that_hold_one(self):
+        with_picture = OpinionFactory(scan=self.scan, figure_digest="abc")
+
+        response = self.client.get(reverse("opinion_list"), {"pictures": "1"})
+
+        rows = list(response.context["page_obj"])
+        self.assertIn(with_picture, rows)
+        self.assertNotIn(self.opinion, rows)
+        self.assertTrue(response.context["current_pictures"])
+
+    def test_the_no_pictures_filter_keeps_the_texts_that_hold_none(self):
+        with_picture = OpinionFactory(scan=self.scan, figure_digest="abc")
+
+        response = self.client.get(
+            reverse("opinion_list"), {"no_pictures": "1"}
+        )
+
+        rows = list(response.context["page_obj"])
+        self.assertIn(self.opinion, rows)
+        self.assertNotIn(with_picture, rows)
+        self.assertTrue(response.context["current_no_pictures"])
+        self.assertContains(response, "No pictures")
+
+    def _tagged(self):
+        """An approved opinion whose spans are over its approved text."""
+        return OpinionFactory(
+            scan=self.scan,
+            status=OpinionReviewStatus.TEXT_REVIEW_DONE,
+            approved_text_key="approved/r1.e0.json",
+            tagged_text_key="approved/r1.e0.json",
+            tag_key="tag/spans-r1.json",
+        )
+
+    def test_the_tagged_filter_keeps_the_texts_tagged_now(self):
+        tagged = self._tagged()
+        # Approved again since its run: its spans are over an older text.
+        stale = OpinionFactory(
+            scan=self.scan,
+            status=OpinionReviewStatus.TEXT_REVIEW_DONE,
+            approved_text_key="approved/r2.e0.json",
+            tagged_text_key="approved/r1.e0.json",
+            tag_key="tag/spans-r1.json",
+        )
+        # The text keys agree, and no spans were placed: not written
+        # (``tagger.is_written``).
+        no_spans = OpinionFactory(
+            scan=self.scan,
+            status=OpinionReviewStatus.TEXT_REVIEW_DONE,
+            approved_text_key="approved/r1.e0.json",
+            tagged_text_key="approved/r1.e0.json",
+        )
+
+        response = self.client.get(reverse("opinion_list"), {"tagged": "1"})
+
+        rows = list(response.context["page_obj"])
+        self.assertIn(tagged, rows)
+        self.assertNotIn(stale, rows)
+        self.assertNotIn(no_spans, rows)
+        self.assertNotIn(self.opinion, rows)
+        self.assertTrue(response.context["current_tagged"])
+
+    def test_the_untagged_filter_keeps_every_other_text(self):
+        tagged = self._tagged()
+
+        response = self.client.get(reverse("opinion_list"), {"tagged": "0"})
+
+        rows = list(response.context["page_obj"])
+        self.assertIn(self.opinion, rows)
+        self.assertNotIn(tagged, rows)
+        self.assertTrue(response.context["current_untagged"])
+        self.assertContains(response, "Not tagged")
+
+    def test_the_pages_keep_the_tagged_filter(self):
+        for _ in range(views.OPINIONS_PER_PAGE + 1):
+            OpinionFactory(scan=self.scan)
+
+        response = self.client.get(reverse("opinion_list"), {"tagged": "0"})
+
+        self.assertContains(response, "&tagged=0")
+
+    def test_the_old_address_of_a_twin_still_filters(self):
+        """A link or a bookmark of the checkbox the dropdown replaced."""
+        tagged = self._tagged()
+
+        response = self.client.get(reverse("opinion_list"), {"untagged": "1"})
+
+        self.assertNotIn(tagged, list(response.context["page_obj"]))
+        self.assertTrue(response.context["current_untagged"])
+
+    def test_the_dropdowns_offer_each_side(self):
+        with_picture = OpinionFactory(scan=self.scan, figure_digest="abc")
+
+        response = self.client.get(reverse("opinion_list"), {"pictures": "0"})
+
+        rows = list(response.context["page_obj"])
+        self.assertIn(self.opinion, rows)
+        self.assertNotIn(with_picture, rows)
+        self.assertTrue(response.context["current_no_pictures"])
+
+    def test_the_non_blocking_filter_drops_an_open_blocking_card(self):
+        """A warning or a dismissed error holds no approval back."""
+        blocked = OpinionFactory(scan=self.scan)
+        OpinionFindingFactory(opinion=blocked, severity=Issue.Severity.ERROR)
+        OpinionFindingFactory(
+            opinion=self.opinion, severity=Issue.Severity.WARNING
+        )
+
+        response = self.client.get(
+            reverse("opinion_list"), {"non_blocking": "1"}
+        )
+
+        rows = list(response.context["page_obj"])
+        self.assertIn(self.opinion, rows)
+        self.assertNotIn(blocked, rows)
+        self.assertTrue(response.context["current_non_blocking"])
+        self.assertContains(response, "Non blocking")
+
+    def test_the_sort_orders_by_the_open_cards(self):
+        """The count of the Warnings column, a dismissed card left out."""
+        many = OpinionFactory(scan=self.scan, first_printed_page=500)
+        for page in (1, 2, 3):
+            OpinionFindingFactory(opinion=many, page_in_opinion=page)
+        one = OpinionFactory(scan=self.scan, first_printed_page=600)
+        OpinionFindingFactory(opinion=one)
+        address = reverse("opinion_list")
+
+        most = self.client.get(
+            address, {"scan": self.scan.pk, "sort": "-warnings"}
+        )
+        fewest = self.client.get(
+            address, {"scan": self.scan.pk, "sort": "warnings"}
+        )
+
+        self.assertEqual(
+            list(most.context["page_obj"]), [many, one, self.opinion]
+        )
+        self.assertEqual(
+            list(fewest.context["page_obj"]), [self.opinion, one, many]
+        )
+        self.assertEqual(most.context["current_sort"], "-warnings")
+
+    def test_the_sort_keeps_the_page_order_of_a_tie(self):
+        """Opinions with the same count stay in the list's own order."""
+        later = OpinionFactory(scan=self.scan, first_printed_page=900)
+        earlier = OpinionFactory(scan=self.scan, first_printed_page=100)
+
+        response = self.client.get(
+            reverse("opinion_list"),
+            {"scan": self.scan.pk, "sort": "-warnings"},
+        )
+
+        self.assertEqual(
+            list(response.context["page_obj"]),
+            [earlier, self.opinion, later],
+        )
+
+    def test_the_sort_takes_a_status_alone(self):
+        response = self.client.get(
+            reverse("opinion_list"),
+            {
+                "status": OpinionReviewStatus.READY_FOR_TEXT_REVIEW,
+                "sort": "-warnings",
+            },
+        )
+
+        self.assertEqual(response.context["current_sort"], "-warnings")
+
+    def test_the_sort_is_refused_past_its_cap(self):
+        """No index serves the order, so the list it takes is bounded."""
+        newer = OpinionFactory(scan=self.scan, first_printed_page=900)
+        OpinionFindingFactory(opinion=self.opinion)
+
+        with patch.object(views, "OPINION_SORT_MAX_ROWS", 1):
+            response = self.client.get(
+                reverse("opinion_list"),
+                {"scan": self.scan.pk, "sort": "-warnings"},
+            )
+
+        self.assertEqual(
+            list(response.context["page_obj"]), [self.opinion, newer]
+        )
+        self.assertEqual(response.context["current_sort"], "")
+        self.assertContains(response, views.OPINION_SORT_SCOPE_MESSAGE)
+
     def test_a_volume_that_is_not_a_number_is_refused(self):
         response = self.client.get(
             reverse("opinion_list"), {"volume": "notanumber"}
@@ -247,27 +431,50 @@ class TestOpinionList(ScanningTestCase):
         )
 
     def test_the_scan_filter_offers_the_scanned_volumes(self):
-        """Every scan with an opinion, in the list's order, and no scan
-        without one."""
+        """Every scan with an opinion, grouped under its reporter, and no
+        scan without one."""
         empty = ScanFactory(reporter=self.reporter, volume=1)
         response = self.client.get(reverse("opinion_list"))
         choices = response.context["scan_choices"]
+        name = self.reporter.cite_name
         self.assertEqual(
             choices,
             [
                 (
-                    str(self.scan.pk),
-                    f"vol. 237 {self.reporter.cite_name}, scan {self.scan.pk}",
+                    name,
+                    [(str(self.scan.pk), f"237 {name} · scan {self.scan.pk}")],
                 )
             ],
         )
-        self.assertNotIn(str(empty.pk), [value for value, _ in choices])
+        values = [value for _, volumes in choices for value, _ in volumes]
+        self.assertNotIn(str(empty.pk), values)
+        self.assertContains(response, f'<optgroup label="{name}">')
         self.assertContains(response, 'name="scan"')
         self.assertContains(response, "All volumes")
         narrowed = self.client.get(
             reverse("opinion_list"), {"scan": self.scan.pk}
         )
         self.assertContains(narrowed, f'value="{self.scan.pk}" selected')
+
+    def test_the_scan_filter_sorts_by_reporter_then_volume(self):
+        """A reporter's volumes in number order, the reporters by name."""
+        other = ReporterFactory(short_name="aaa", full_name="Aaa Reports")
+        for volume in (10, 9):
+            OpinionFactory(
+                scan=ScanFactory(reporter=self.reporter, volume=volume)
+            )
+        OpinionFactory(scan=ScanFactory(reporter=other, volume=5))
+
+        choices = self.client.get(reverse("opinion_list")).context[
+            "scan_choices"
+        ]
+
+        names = [name for name, _ in choices]
+        self.assertEqual(names, sorted(names, key=str.lower))
+        mine = dict(choices)[self.reporter.cite_name]
+        self.assertEqual(
+            [label.split()[0] for _, label in mine], ["9", "10", "237"]
+        )
 
     def test_the_ordering_is_total(self):
         """Two scans of one reporter and volume tie on the four keys

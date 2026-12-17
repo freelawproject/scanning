@@ -12,7 +12,16 @@ from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import PasswordChangeForm
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
-from django.db.models import Count, Exists, OuterRef, Prefetch, Q
+from django.db.models import (
+    Count,
+    Exists,
+    F,
+    OuterRef,
+    Prefetch,
+    Q,
+    Subquery,
+)
+from django.db.models.functions import Coalesce
 from django.http import Http404, HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -213,19 +222,44 @@ def scan_detail(request: HttpRequest, pk: int) -> HttpResponse:
     return redirect("scan_process", pk=scan.pk)
 
 
+def _switch(
+    request: HttpRequest, name: str, opposite: str
+) -> tuple[bool, bool]:
+    """Return one dropdown of the list's filters: the switch and its twin.
+
+    ``?name=1`` keeps the opinions of the switch, ``?name=0`` the others,
+    and nothing keeps every one. ``?opposite=1`` is the twin too, the
+    address of the checkbox the dropdown replaced, which links and
+    bookmarks still carry.
+
+    :param request: The current HTTP request.
+    :param name: The switch, as the dropdown names it.
+    :param opposite: The old name of its twin.
+    :returns: ``(switch on, twin on)``; never both.
+    """
+    value = request.GET.get(name)
+    if value == "1":
+        return True, False
+    return False, value == "0" or request.GET.get(opposite) == "1"
+
+
 def _filtered_opinions(request: HttpRequest):
     """Return the opinions of the list's filters, and the filters.
 
     The four filters of ``/opinions/`` (scan, reporter, status, volume)
-    and the ``blocking`` switch, in the list's order, for the list and
-    for the blocking review, which reads the same query string. The
+    and the ``blocking``, ``non_blocking``, ``pictures``,
+    ``no_pictures``, ``tagged`` and ``untagged`` switches,
+    in the list's order or in the order of ``sort``
+    (:func:`_by_open_cards`), for the list and for the blocking review,
+    which reads the same query string. The
     ``opinion`` filter is the review page's: its two buttons open the
     blocking and the warnings review of that opinion alone.
 
     :param request: The current HTTP request.
     :returns: ``(queryset, {"scan", "reporter", "status", "volume",
-        "opinion", "blocking"})``, the current values as the form shows
-        them.
+        "opinion", "blocking", "non_blocking", "pictures", "no_pictures",
+        "tagged", "untagged", "sort"})``,
+        the current values as the form shows them.
     """
     # The scan's caches stay on disk (#582): the join repeats them on
     # each of a page's rows, and no reader of the list needs one.
@@ -261,9 +295,44 @@ def _filtered_opinions(request: HttpRequest):
         opinions_qs = opinions_qs.filter(pk=opinion_filter)
     else:
         opinion_filter = ""
-    blocking_only = request.GET.get("blocking") == "1"
+    blocking_only, non_blocking_only = _switch(
+        request, "blocking", "non_blocking"
+    )
     if blocking_only:
         opinions_qs = _with_open_blocking_card(opinions_qs)
+    # The twin of the switch above: the opinions no open card holds
+    # back. Both at once name no opinion, and the form unchecks one.
+    if non_blocking_only:
+        opinions_qs = _without_open_blocking_card(opinions_qs)
+    # The text holds a picture: the stamp of the ensemble (#463), a
+    # column of the row, where the Pictures column counts the boxes of
+    # the pages with the junk rule, in Python and for one page alone.
+    pictures_only, no_pictures_only = _switch(
+        request, "pictures", "no_pictures"
+    )
+    if pictures_only:
+        opinions_qs = opinions_qs.exclude(figure_digest="")
+    # The twin of the switch above: a text with no picture, which is a
+    # text the ensemble has not built yet too, because the stamp is
+    # blank until then. Both at once name no opinion, and the form
+    # unchecks one.
+    if no_pictures_only:
+        opinions_qs = opinions_qs.filter(figure_digest="")
+    # The tagger's spans are over the text approved now: the rule of
+    # ``tagger.is_written`` over three columns of the row (the spans, the
+    # approved text, and the text the spans were placed on). Its twin is
+    # every other opinion, an approved one whose run is out or never
+    # started and one not approved yet; the status filter narrows it.
+    tagged = (
+        Q(tagged_text_key=F("approved_text_key"))
+        & ~Q(approved_text_key="")
+        & ~Q(tag_key="")
+    )
+    tagged_only, untagged_only = _switch(request, "tagged", "untagged")
+    if tagged_only:
+        opinions_qs = opinions_qs.filter(tagged)
+    if untagged_only:
+        opinions_qs = opinions_qs.exclude(tagged)
     # The order never crosses a table: ordered by the reporter's name,
     # the scan's volume and the opinion's page at once, no index served
     # the sort, and at a hundred thousand rows Postgres joined and
@@ -279,6 +348,14 @@ def _filtered_opinions(request: HttpRequest):
     else:
         order = ("-pk",)
     opinions_qs = opinions_qs.order_by(*order)
+    sort = request.GET.get("sort") or ""
+    if sort not in OPINION_SORTS:
+        sort = ""
+    elif _over_the_sort_cap(opinions_qs):
+        messages.error(request, OPINION_SORT_SCOPE_MESSAGE)
+        sort = ""
+    else:
+        opinions_qs = _by_open_cards(opinions_qs, sort, order)
     return opinions_qs, {
         "scan": scan_filter,
         "reporter": reporter_filter,
@@ -286,6 +363,12 @@ def _filtered_opinions(request: HttpRequest):
         "volume": volume_filter or "",
         "opinion": opinion_filter,
         "blocking": blocking_only,
+        "non_blocking": non_blocking_only,
+        "pictures": pictures_only,
+        "no_pictures": no_pictures_only,
+        "tagged": tagged_only,
+        "untagged": untagged_only,
+        "sort": sort,
     }
 
 
@@ -307,6 +390,86 @@ def _with_open_blocking_card(opinions_qs):
     counts by (#375).
     """
     return _with_open_card(opinions_qs, blocking_filter())
+
+
+def _without_open_blocking_card(opinions_qs):
+    """Keep the opinions whose approval waits on no open card.
+
+    The complement of :func:`_with_open_blocking_card`, by the same
+    rule: an opinion with warnings alone, or with no card at all.
+    """
+    return opinions_qs.exclude(
+        Exists(
+            OpinionFinding.objects.filter(opinion=OuterRef("pk")).filter(
+                blocking_filter()
+            )
+        )
+    )
+
+
+#: The orders of ``/opinions/`` by the count of the Warnings column,
+#: as the ``sort`` select offers them.
+OPINION_SORTS = {
+    "-warnings": "Most warnings first",
+    "warnings": "Fewest warnings first",
+}
+
+#: The most opinions the sort by warnings counts. No index serves that
+#: order, so each kept opinion costs a count of its open cards on every
+#: page of the walk; a filter that keeps more is refused, whichever
+#: filter it is, because a status alone can keep most of the corpus.
+OPINION_SORT_MAX_ROWS = 20_000
+
+OPINION_SORT_SCOPE_MESSAGE = (
+    f"The sort by warnings takes at most {OPINION_SORT_MAX_ROWS:,} "
+    "opinions: narrow the list with a scan, a volume, a reporter or a "
+    "status first."
+)
+
+
+def _over_the_sort_cap(opinions_qs) -> bool:
+    """Return whether the filters keep more opinions than the sort takes.
+
+    A probe of one row past :data:`OPINION_SORT_MAX_ROWS`, in no order,
+    so it stops at the cap and never counts the corpus.
+    """
+    return (
+        opinions_qs.order_by()
+        .values("pk")[OPINION_SORT_MAX_ROWS : OPINION_SORT_MAX_ROWS + 1]
+        .exists()
+    )
+
+
+def _by_open_cards(opinions_qs, sort: str, order: tuple):
+    """Order the opinions by their count of open cards.
+
+    The count is the number of the Warnings column
+    (``opinions.finding_counts``: every card with no dismissal). No
+    index serves this order: Postgres counts the open cards of every
+    opinion the filters keep, one probe of the finding table's opinion
+    index each, and sorts them, so the caller refuses it past
+    :data:`OPINION_SORT_MAX_ROWS`. Opinions with the same count keep
+    the list's own order, which ends in the pk, so the order is total
+    and a LIMIT/OFFSET walk shows each opinion once.
+
+    :param opinions_qs: The filtered opinions.
+    :param sort: A key of :data:`OPINION_SORTS`.
+    :param order: The list's own order, the tie-break.
+    :returns: The queryset, ordered.
+    """
+    open_cards = (
+        OpinionFinding.objects.filter(
+            opinion=OuterRef("pk"), dismissal__isnull=True
+        )
+        .order_by()
+        .values("opinion")
+        .annotate(n=Count("pk"))
+        .values("n")
+    )
+    count = Coalesce(Subquery(open_cards), 0)
+    return opinions_qs.annotate(open_cards=count).order_by(
+        "open_cards" if sort == "warnings" else "-open_cards", *order
+    )
 
 
 #: The blocking review takes one volume at a time.
@@ -331,26 +494,34 @@ def _review_url(current: dict, route: str) -> str | None:
     return f"{address}?{urlencode(query)}" if query else address
 
 
-def _scan_choices() -> list[tuple[str, str]]:
-    """Return the volumes the list's scan filter offers.
+def _scan_choices() -> list[tuple[str, list[tuple[str, str]]]]:
+    """Return the volumes the list's scan filter offers, by reporter.
 
-    Every scan with an opinion row, in the list's order, named as the
-    rows name them (``vol. 682 F.Supp.3d, scan 2337``). One query over
-    the scans, with the opinions as a semi-join on their scan index,
-    and the caches of every one of them left on disk (#582).
+    Every scan with an opinion row, grouped under its reporter's
+    citation name in alphabetical order, the volumes of each in number
+    order, each named as a citation (``682 F. Supp. 3d · scan 2337``), so
+    a reviewer finds a volume as they would cite it. One query over the
+    scans, with the opinions as a semi-join on their scan index, and the
+    caches of every one of them left on disk (#582); the reporter's
+    citation name is a property, so the sort is in Python.
 
-    :returns: ``(scan pk, label)`` pairs.
-    :rtype: list[tuple[str, str]]
+    :returns: ``(reporter, [(scan pk, label)])`` pairs.
+    :rtype: list[tuple[str, list[tuple[str, str]]]]
     """
     scans = (
         Scan.objects.filter(pk__in=Opinion.objects.values("scan_id"))
         .select_related("reporter")
         .defer(*Scan.large_fields())
-        .order_by("reporter__short_name", "volume", "pk")
     )
+    groups: dict[str, list[tuple[int, int, str]]] = {}
+    for s in scans:
+        name = s.reporter.cite_name
+        groups.setdefault(name, []).append(
+            (s.volume, s.pk, f"{s.volume} {name} · scan {s.pk}")
+        )
     return [
-        (str(s.pk), f"vol. {s.volume} {s.reporter.cite_name}, scan {s.pk}")
-        for s in scans
+        (name, [(str(pk), label) for _, pk, label in sorted(groups[name])])
+        for name in sorted(groups, key=str.lower)
     ]
 
 
@@ -410,6 +581,13 @@ def opinion_list(request: HttpRequest) -> HttpResponse:
             "current_status": current["status"],
             "current_volume": current["volume"],
             "current_blocking": current["blocking"],
+            "current_non_blocking": current["non_blocking"],
+            "current_pictures": current["pictures"],
+            "current_no_pictures": current["no_pictures"],
+            "current_tagged": current["tagged"],
+            "current_untagged": current["untagged"],
+            "current_sort": current["sort"],
+            "sort_choices": list(OPINION_SORTS.items()),
             "blocking_review_url": _review_url(
                 current, "opinion_blocking_review"
             ),

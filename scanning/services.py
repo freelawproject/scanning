@@ -1889,7 +1889,7 @@ def _import_detections(
         come back.
     :return: How many rows were created.
     """
-    from scanning import columns
+    from scanning import bands, columns
     from scanning import detections as decisions
 
     scan = Scan.objects.get(pk=scan_pk)
@@ -1903,6 +1903,9 @@ def _import_detections(
             # The rows the decisions were made on are the shaped rows.
             columns.separate_rows(scan, cells)
             columns.trim_feet(scan, cells)
+            # Its own run alone: the hand-drawn rows kept above are
+            # still at their page of the run before.
+            bands.trim_rows(scan, cells, run=run)
         landed, stale = decisions.resolve(scan)
         moved = 0
         if run is not None and kept:
@@ -1920,6 +1923,34 @@ def _import_detections(
         len(stale),
     )
     return rows_written
+
+
+def _run_model_name(detections: list) -> str:
+    """Return the ``Detection.model_name`` of a merged run's rows.
+
+    One decision for the whole run, off blackletter's own reader,
+    rather than a guess per row: the run either came from the bl-warm
+    family or it did not. Inside the family the name is the weight's
+    own when one weight drew every row (``bl_hein``, #633), so the
+    admin can tell a Hein volume's rows apart; the gates never read
+    this column, only ``found_by``.
+
+    :param detections: The merged document's ``detections`` list.
+    :returns: A ``Detection.ModelName`` value, or blank for a run
+        outside the family.
+    :rtype: str
+    """
+    if not rows_are_bl_warm(detections):
+        return ""
+    names = {
+        found.get("model")
+        for entry in detections
+        for found in entry.get("found_by") or []
+        if isinstance(found, dict)
+    }
+    if names == {Detection.ModelName.BL_HEIN.value}:
+        return Detection.ModelName.BL_HEIN
+    return Detection.ModelName.BL_WARM
 
 
 def _replace_model_detections(
@@ -1949,12 +1980,7 @@ def _replace_model_detections(
         model_name=Detection.ModelName.MANUAL
     ).delete()
 
-    # One decision for the whole run, off blackletter's own reader,
-    # rather than a guess per row: the run either came from bl-warm or
-    # it did not.
-    model_name = (
-        Detection.ModelName.BL_WARM if rows_are_bl_warm(detections) else ""
-    )
+    model_name = _run_model_name(detections)
     rows = []
     for entry in detections:
         bbox = entry.get("bbox") or [0, 0, 1, 1]
@@ -2077,6 +2103,7 @@ def run_compute_redactions(
     """
     from scanning import (
         apply,
+        bands,
         brackets,
         columns,
         editorial,
@@ -2254,6 +2281,7 @@ def run_compute_redactions(
             # A column box the model ran to the foot of the facing
             # column ends at its own last line of print.
             columns.trim_feet(scan, cells)
+            bands.trim_rows(scan, cells)
 
         # The brackets the reader saw, stored as rows so that the
         # findings can be rebuilt from the rows alone (#328). It reads
@@ -2287,6 +2315,7 @@ def run_compute_redactions(
             with _log_stage("Column gutter"):
                 columns.separate_rows(scan, cells)
                 columns.trim_feet(scan, cells)
+                bands.trim_rows(scan, cells)
 
         # One corrected document for the pairing and the geometry, and
         # one pairing (#240 PR C): the boundaries are rows written from
@@ -2316,6 +2345,11 @@ def run_compute_redactions(
         _update_progress(scan_pk, "Fitting the text redactions...")
         with _log_stage("Text redaction fit"):
             text_fit.fit_rects(rects, cells, document.pages)
+        # A headnote rect ends at a key icon centred under the last
+        # lines of the opinion before (#624): blackletter gives the next
+        # opinion's headnotes the right column from its top.
+        with _log_stage("Centred key fit"):
+            bands.clip_headnotes(scan, rects, document.pages)
         # A running head's whiteout the model drew short grows across the
         # text width at its own height, so no letter of it is left on the
         # page; the page number stays.

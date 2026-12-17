@@ -277,12 +277,13 @@ class TestTheRule(ScanningTestCase):
         self.assertTrue(found[0]["metadata"]["no_column"])
 
     def test_on_a_page_with_no_column_the_guess_is_the_blocks_column(self):
-        # The + adds the column the block sits in: the footnote under
-        # it is inside, the running head above it is not, and a cell in
-        # the other column is not. The address stays the block. The
-        # running head sits in its header box, so it is covered and no
-        # card of its own; the footnote is a card of its own, far
-        # enough down to be its own block.
+        # The + adds the column the block sits in: the running head
+        # above it is not inside, a cell in the other column is not,
+        # and neither is the footnote under it, which is a card of its
+        # own, far enough down to be its own block, whose answer is a
+        # footnote box (1963's pages 20 and 21: a column over footnotes
+        # already boxed). The address stays the block. The running head
+        # sits in its header box, so it is covered and no card of its own.
         make_detection(
             self.scan,
             "PAGE_HEADER",
@@ -311,12 +312,35 @@ class TestTheRule(ScanningTestCase):
         card = cards[tuple(OUTSIDE)]
         self.assertTrue(card["metadata"]["no_column"])
         self.assertEqual(
-            card["metadata"]["guess"], [1000.0, 200.0, 1600.0, 1900.0]
+            card["metadata"]["guess"], [1000.0, 200.0, 1600.0, 600.0]
         )
         # The other column's card keeps its own column.
         other = cards[(100.0, 200.0, 900.0, 600.0)]
         self.assertEqual(
             other["metadata"]["guess"], [100.0, 200.0, 900.0, 600.0]
+        )
+
+    def test_a_cell_in_a_footnote_box_stays_out_of_the_column(self):
+        make_detection(
+            self.scan,
+            "FOOTNOTES",
+            page_index=0,
+            x0=1000.0,
+            y0=1780.0,
+            x1=1600.0,
+            y1=1920.0,
+        )
+        self.write(
+            cell("Left outside"),
+            cell(
+                "9. On March 12, 2019, Ramos", [1050.0, 1800.0, 1550.0, 1900.0]
+            ),
+        )
+        card = {tuple(f["metadata"]["bbox"]): f for f in self.found()}[
+            tuple(OUTSIDE)
+        ]
+        self.assertEqual(
+            card["metadata"]["guess"], [1000.0, 200.0, 1600.0, 600.0]
         )
 
     def test_on_a_page_with_no_column_the_guess_leaves_the_picture_out(self):
@@ -983,6 +1007,25 @@ class TestTheCard(ScanningTestCase):
         self.assertIsNotNone(self.cards().get().dismissal_id)
         self.assertEqual(ReviewDismissal.objects.count(), 1)
 
+    def test_a_dismissed_card_offers_to_cover_it_with_the_margin(self):
+        """The dismissed card keeps its Undo and offers "Cover with
+        margin", which the open card does not: the block is judged not
+        text before the margin is pulled over it."""
+        findings.rebuild(self.scan, run=None)
+        self.client.force_login(self.make_user())
+        url = reverse("review_findings", kwargs={"pk": self.scan.pk})
+        self.assertNotIn(
+            "coverWithMargin(this)", self.client.get(url).json()["html"]
+        )
+
+        findings.dismiss(self.scan, self.cards().get(), self.make_user())
+        findings.rebuild(self.scan, run=None)
+        html = self.client.get(url).json()["html"]
+
+        self.assertIn("coverWithMargin(this)", html)
+        self.assertIn("Cover with margin", html)
+        self.assertIn("data-cover-margin", html)
+
 
 #: A line of text in the reader's render: x 108-540 pt, y 360-378 pt.
 LINE = [300.0, 1000.0, 1500.0, 1050.0]
@@ -1189,6 +1232,41 @@ class TestTheCutLine(ScanningTestCase):
             ).exists()
         )
 
+    def test_the_card_offers_to_remove_the_box_and_the_removal_ends_it(self):
+        """A headnote box over a line of the opinion is a box to take
+        out, not to grow: the card offers both, and the box's own
+        dismiss answers it."""
+        make_boundary(
+            self.scan,
+            make_detection(self.scan, "CASE_CAPTION", page_index=1),
+            make_detection(self.scan, "KEY_ICON", page_index=1),
+        )
+        box = make_redaction(self.scan, x0=100.0, y0=355.0, x1=470.0, y1=385.0)
+        self.write(cell("the words of the line", LINE))
+        findings.rebuild(self.scan)
+        self.client.force_login(self.make_user())
+
+        html = self.client.get(
+            reverse("review_findings", kwargs={"pk": self.scan.pk})
+        ).json()["html"]
+        self.assertIn("Cover the line", html)
+        self.assertIn("removeCutBox(this)", html)
+        self.assertIn(f'data-redaction-id="{box.pk}"', html)
+
+        answer = self.client.post(
+            reverse(
+                "dismiss_redaction",
+                kwargs={"pk": self.scan.pk, "redaction_id": box.pk},
+            )
+        )
+
+        self.assertEqual(answer.status_code, 200)
+        self.assertFalse(
+            Issue.objects.filter(
+                scan=self.scan, check_name=CheckName.REDACTION_CUTS_TEXT
+            ).exists()
+        )
+
 
 class TestThePageScopedRebuild(ScanningTestCase):
     """A write on one page rebuilds the page passes for that page alone
@@ -1297,7 +1375,7 @@ class TestThePageScopedRebuild(ScanningTestCase):
         a page rebuild must name exactly the checks it rewrote."""
         import inspect
 
-        from scanning import editorial, pictures
+        from scanning import bands, editorial, pictures
         from scanning.models import REVIEW2_CHECKS
 
         takers = {
@@ -1305,6 +1383,7 @@ class TestThePageScopedRebuild(ScanningTestCase):
             undetected.uncovered: CheckName.UNDETECTED_TEXT,
             undetected.cut_lines: CheckName.REDACTION_CUTS_TEXT,
             pictures.uncovered: CheckName.UNBOXED_PICTURE,
+            bands.over_boundary: CheckName.IMAGE_OVER_BOUNDARY,
             findings._uncovered_headnote_findings: CheckName.UNCOVERED_HEADNOTE,
         }
         for fn in takers:

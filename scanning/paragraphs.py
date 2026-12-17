@@ -28,6 +28,11 @@ paragraph when all four are true:
    (#428): it is the next item, not the rest of the one above.
 4. The text says the sentence goes on (:func:`continues`).
 
+A group the ensemble stamped ``syllabus_start`` (#518) starts a block
+whatever the four say, and its paragraph carries the stamp: the final
+XML opens the syllabus there, and a join would hide the start inside
+the paragraph above.
+
 A column that ends at the end of a sentence, with a capital letter at
 the top of the next, is a break the rule keeps. The legacy pipeline
 read the indent of the first line to tell it apart; a group box has no
@@ -55,13 +60,21 @@ approval.
 
 import re
 
-#: Version of the approved object this module writes.
+#: Version of the approved object this module writes. The
+#: ``syllabus_start`` stamp of a paragraph (#518) is an addition under
+#: this version and no new one: the export and the tagger refuse an
+#: object of another version (``tagger.check_approved``), and the
+#: rewrite moves a row only when its key changes, so a new number
+#: would refuse every stored text with no command to write it again.
+#: A text without the stamp opens its syllabus by the heading's words
+#: alone (``casebody.syllabus_range``).
 APPROVED_SCHEMA = 1
 
 #: Version of the join rule and of the footnote rule. It is in the
 #: object and in its key: raise it when the same ensemble document
-#: gives another text.
-JOIN_RULE = 2
+#: gives another text. Rule 4 takes the footnotes of the opinion before
+#: out of the notes of a first page (#457).
+JOIN_RULE = 4
 
 #: What a join writes between two groups: a line break, never a space,
 #: so the dehyphenation downstream reads the two edges as one.
@@ -78,6 +91,9 @@ JOINABLE_KINDS = frozenset({"paragraph", LIST_ITEM})
 #: A picture (#463), ``markup.FIGURE``: a paragraph of its own, never
 #: joined, with no text.
 FIGURE = "figure"
+
+#: The kind of a heading, which no footnote group keeps.
+HEADING = "heading"
 
 #: The mark of one list item (``markup.ITEM``, #428), spelled here to
 #: keep this module free of imports; ``test_paragraphs`` pins it.
@@ -125,12 +141,37 @@ _LABEL_ALONE = re.compile(r"^\s*(\d{1,3}|[*†‡§¶]{1,3})\s*$")
 #: then space.
 _AFTER_LABEL = re.compile(r"[.)]?\s*")
 
+#: A footnote label inside a text: after the end of a sentence (or a
+#: comma an engine read for its period), a number, a period or a closing
+#: parenthesis, and a word that starts a sentence.
+_INLINE_LABEL = re.compile(
+    r"(?<=[.,;:!?\"”’')\]])\s+(\d{1,3})[.)]\s+(?=[\"“‘'(\[]*[A-Z§])"
+)
+
+#: What takes a number after it, so the number is no label: an
+#: abbreviation of a citation ("ECF No. 5. The", "Fed. R. Civ. P. 13.
+#: The", "Doc. 14. The"), any single capital with a period, and a number
+#: and a comma, the list of a pin cite ("Id. at 12, 13. The").
+_TAKES_A_NUMBER = re.compile(
+    r"(?:\b(?:Nos?|nn?|pp?|fn|[Aa]rts?|[Ss]ecs?|[Cc]hs?|[Vv]ols?|[Ee]xs?"
+    r"|[Dd]ocs?|[Dd]kts?|[Tt]rs?|[Aa]pps?|[Ff]igs?|[Cc]ls?|[Pp]ts?|[Tt]its?"
+    r"|[Rr]ecs?|[Ee]xhs?|[A-Z])\.|\d,)$"
+)
+
+#: A label that starts a text with its period or parenthesis: the form
+#: no continuation takes ("28 U.S.C." has neither).
+_OWN_LABEL = re.compile(r"^\s*(\d{1,3})[.)]")
+
 #: How far past the last number a number may go and still be a label.
 #: A footnote can be missing from the opinion (on a page a redaction
 #: took), so the next label is not always the last plus one; a larger
 #: jump is the start of a continuation that begins with a number, such
 #: as "28 U.S.C. 1291".
 LABEL_STEP = 3
+
+#: The reason of a drop the mask of a neighbour opinion took
+#: (``opinion_ocr.verdict``): the page holds text of another opinion.
+OUTSIDE = "outside"
 
 
 def continues(before: str, after: str) -> bool:
@@ -231,6 +272,8 @@ def _joins(before: dict | None, after: dict) -> str | None:
         return None
     if kind == LIST_ITEM and _starts_item(below):
         return None
+    if below.get("syllabus_start"):
+        return None
     if not continues(_before_mark(above), below.get("text") or ""):
         return None
     return edge
@@ -273,6 +316,7 @@ def _paragraph(item: dict, text: str | None = None, marks=None) -> dict:
     paragraph = {
         "kind": group.get("kind") or "paragraph",
         "blockquote": bool(group.get("blockquote")),
+        "syllabus_start": bool(group.get("syllabus_start")),
         "text": text,
         "marks": [dict(mark) for mark in marks],
         "pages": [item["page"]],
@@ -472,6 +516,156 @@ def _starts_again(label: str, last: int | None) -> bool:
     )
 
 
+def _is_marked_label(
+    label: str, last: int | None, page: int, marked: dict[int, set[int]]
+) -> bool:
+    """Return whether a number past ``LABEL_STEP`` is still a label.
+
+    The body is the evidence: a ``sup`` mark of that number on the page
+    of the group or on the page before it (a mark in the last line of a
+    page sends its note to the next). Without it one label the engines
+    missed ends the series, because every label after it is more than
+    ``LABEL_STEP`` past the last one read: notes 3 to 7 read as two
+    blocks left the last label at 3, and notes 8 to 29 went into note 3.
+    A continuation that starts with a number ("28 U.S.C. 1291") is a
+    label only where the body cites a note of that number there.
+
+    :param label: The label :func:`split_label` read.
+    :param last: The last number that started a note.
+    :param page: The page of the group.
+    :param marked: :func:`mark_pages`.
+    """
+    if not label.isdigit() or last is None or int(label) <= last:
+        return False
+    return bool(marked.get(int(label), set()) & {page, page - 1})
+
+
+def inline_labels(
+    text: str,
+    start: int,
+    last: int | None,
+    page: int,
+    marked: dict[int, set[int]],
+    taken: frozenset[int] = frozenset(),
+) -> list[int]:
+    """Return the offsets at which a footnote starts inside a text.
+
+    The engines read several short notes of a page as one block, cut at
+    the column edge and not at the notes, so a label is in the middle of
+    a group ("... shortly before. 4. In both ..."). It starts a note
+    only when all of this holds: it follows the end of a sentence, it is
+    the next number of the series and no other (the last label plus
+    one), the body cites that number on the page of the group or the
+    page before, nothing that takes a number is before it
+    (``_TAKES_A_NUMBER``), and no later group of the page or the next
+    starts with that number. The body is the proof, as in
+    :func:`_is_marked_label`: a sentence that ends in a number and a
+    period is no note without its mark.
+
+    A wrong cut costs more than a missed one. A missed label leaves a
+    note inside the note before it, with its text. A number of a
+    citation taken for a label ("See App. 10, 14. The witness") makes a
+    note of the rest of the sentence, and the real note of that number,
+    a group of its own further down, then reads as a step back and goes
+    into it. So the step is one, and a number a later group owns is
+    that group's.
+
+    :param text: The text of one footnote group.
+    :param start: Where the search starts: after the label of the group.
+    :param last: The last number that started a note.
+    :param page: The page of the group.
+    :param marked: :func:`mark_pages`.
+    :param taken: The numbers that start a later group of this page or
+        the next (:func:`_own_labels`).
+    :returns: The offset of each label, in order.
+    :rtype: list[int]
+    """
+    cuts: list[int] = []
+    if last is None:
+        return cuts
+    for found in _INLINE_LABEL.finditer(text, start):
+        number = int(found.group(1))
+        if number != last + 1 or number in taken:
+            continue
+        if not marked.get(number, set()) & {page, page - 1}:
+            continue
+        if _TAKES_A_NUMBER.search(text[: found.start()]):
+            continue
+        cuts.append(found.start(1))
+        last = number
+    return cuts
+
+
+def _cut(item: dict, cuts: list[int]) -> list[dict]:
+    """Return the items of one group cut at the labels inside it.
+
+    Each part is the group with its share of the text and of the marks,
+    so a part is joined and written by the rules of a whole group.
+
+    :param item: The item of the group.
+    :param cuts: :func:`inline_labels`.
+    :returns: One item per part, in order.
+    :rtype: list[dict]
+    """
+    group = item["group"]
+    text = group.get("text") or ""
+    parts = []
+    for start, end in zip([0, *cuts], [*cuts, len(text)], strict=True):
+        share = text[start:end].rstrip()
+        stop = start + len(share)
+        marks = [
+            {
+                **mark,
+                "start": max(mark["start"], start) - start,
+                "end": min(mark["end"], stop) - start,
+            }
+            for mark in group.get("marks") or []
+            if min(mark["end"], stop) > max(mark["start"], start)
+        ]
+        parts.append(
+            {**item, "group": {**group, "text": share, "marks": marks}}
+        )
+    return parts
+
+
+def _number_marks(document: dict) -> list[tuple[int, int]]:
+    """Return ``(number, page)`` of each numbered mark of the body.
+
+    A mark is a ``sup`` mark whose text is a number alone, in the order
+    of the body flow; the page is its ``page_in_opinion``.
+
+    :param document: The ensemble document.
+    :rtype: list[tuple[int, int]]
+    """
+    found = []
+    for item in _flow(document, BODY_SECTION):
+        group = item.get("group")
+        if group is None:
+            continue
+        text = group.get("text") or ""
+        for mark in sorted(
+            (m for m in group.get("marks") or [] if m.get("kind") == "sup"),
+            key=lambda m: m["start"],
+        ):
+            label = _LABEL_ALONE.match(text[mark["start"] : mark["end"]])
+            if label and label.group(1).isdigit():
+                found.append((int(label.group(1)), item["page"]))
+    return found
+
+
+def mark_pages(document: dict) -> dict[int, set[int]]:
+    """Return the pages on which the body cites each footnote number.
+
+    :param document: The ensemble document.
+    :returns: ``{number: the pages of its marks}``.
+    :rtype: dict[int, set[int]]
+    """
+    pages: dict[int, set[int]] = {}
+    for number, page in _number_marks(document):
+        pages.setdefault(number, set()).add(page)
+    return pages
+
+
 def mark_restarts(document: dict) -> list[tuple[str, int]]:
     """Return where the footnote marks of the body start again.
 
@@ -490,26 +684,218 @@ def mark_restarts(document: dict) -> list[tuple[str, int]]:
     """
     restarts = []
     last = None
-    for item in _flow(document, BODY_SECTION):
+    for number, page in _number_marks(document):
+        if _starts_again(str(number), last):
+            restarts.append((str(number), page))
+        last = number
+    return restarts
+
+
+def _plain_note(item: dict) -> dict:
+    """Return a footnote item as the paragraph it is.
+
+    An engine that takes the first line of a note for a section heading
+    ("21. Specifically, Giraud II ruled as follows:") labels it one and
+    marks it bold, and the marks of a group are a union, so one engine
+    is enough. A footnote holds no heading: the kind is a paragraph,
+    and a ``strong`` mark over the whole group goes. A mark over a part
+    of it stays, because the print has bold there: the label of a note,
+    and the rule a note names ("3. ORPC 1.1 provides:").
+
+    A list label with no item is no list either: one engine labels a
+    numbered note a list item, and a footnote keeps no ``li`` mark. The
+    half of a note in the next column is a paragraph, and two kinds
+    never join, so the note broke in the middle of a word.
+
+    :param item: The item of a footnote group.
+    :returns: The item, or a copy with the kind and the marks changed.
+    :rtype: dict
+    """
+    group = item["group"]
+    end = len((group.get("text") or "").rstrip())
+    marks = [
+        mark
+        for mark in group.get("marks") or []
+        if not (
+            mark.get("kind") == "strong"
+            and mark["start"] == 0
+            and mark["end"] >= end
+        )
+    ]
+    kind = group.get("kind")
+    if kind == HEADING or (
+        kind == LIST_ITEM and not any(m.get("kind") == ITEM for m in marks)
+    ):
+        kind = "paragraph"
+    if kind == group.get("kind") and len(marks) == len(
+        group.get("marks") or []
+    ):
+        return item
+    return {**item, "group": {**group, "kind": kind, "marks": marks}}
+
+
+def _opening_mark(document: dict) -> tuple[int, int] | None:
+    """Return ``(number, page)`` of the first numbered mark of the body.
+
+    The first page of an opinion that starts in the middle of a page can
+    hold the last footnotes of the opinion before it. Their labels are
+    the end of another series ("26."), so the opinion's own note 1 reads
+    as a step back and went into that note, with every note up to the
+    foreign label. The body says where its own series starts: its first
+    mark (:func:`_opens`).
+
+    :param document: The ensemble document.
+    :returns: The mark, or None when the body has none.
+    """
+    marks = _number_marks(document)
+    return marks[0] if marks else None
+
+
+def _is_foreign(
+    last: int | None, last_page: int | None, marked: dict[int, set[int]]
+) -> bool:
+    """Return whether the last note is one the body does not cite.
+
+    A note of the opinion has its mark on its page or the page before.
+    The last note of the opinion before has none there: its number is
+    cited further on, if at all.
+
+    :param last: The last number that started a note.
+    :param last_page: The page of that note.
+    :param marked: :func:`mark_pages`.
+    """
+    if last is None or last_page is None:
+        return False
+    return not marked.get(last, set()) & {last_page, last_page - 1}
+
+
+def _opens(
+    split: tuple | None,
+    item: dict,
+    last: int | None,
+    opening: tuple[int, int] | None,
+) -> bool:
+    """Return whether a group's label is the first note of the opinion,
+    after the notes of the opinion before it.
+
+    The label is the number of the body's first mark, on the page of
+    that mark or the next, and a step back from the last label. The
+    caller passes ``opening`` only while the last note is foreign
+    (:func:`_is_foreign`) and the first note has not started, so a
+    continuation that starts with a small number after one of the
+    opinion's own notes stays text.
+
+    :param split: :func:`split_label` of the group.
+    :param item: The item of the group.
+    :param last: The last number that started a note.
+    :param opening: :func:`_opening_mark`, or None.
+    """
+    return (
+        split is not None
+        and opening is not None
+        and split[0].isdigit()
+        and int(split[0]) == opening[0]
+        and opening[1] <= item["page"] <= opening[1] + 1
+        and _starts_again(split[0], last)
+    )
+
+
+def _own_labels(flow: list[dict]) -> list[tuple[int, int, int]]:
+    """Return ``(index in the flow, number, page)`` of each group that
+    starts with a label of its own: a number with its period or its
+    parenthesis, or a ``sup`` mark. :func:`inline_labels` leaves such a
+    number to its group."""
+    found = []
+    for index, item in enumerate(flow):
         group = item.get("group")
         if group is None:
             continue
         text = group.get("text") or ""
-        for mark in sorted(
-            (m for m in group.get("marks") or [] if m.get("kind") == "sup"),
-            key=lambda m: m["start"],
+        own = _OWN_LABEL.match(text)
+        if own:
+            found.append((index, int(own.group(1)), item["page"]))
+            continue
+        split = split_label(group)
+        if (
+            split
+            and split[0].isdigit()
+            and any(
+                mark.get("kind") == "sup" and not text[: mark["start"]].strip()
+                for mark in group.get("marks") or []
+            )
         ):
-            found = _LABEL_ALONE.match(text[mark["start"] : mark["end"]])
-            if not found or not found.group(1).isdigit():
-                continue
-            if _starts_again(found.group(1), last):
-                restarts.append((str(int(found.group(1))), item["page"]))
-            last = int(found.group(1))
-    return restarts
+            found.append((index, int(split[0]), item["page"]))
+    return found
 
 
-def footnotes(document: dict) -> list[dict]:
-    """Return the footnotes of an opinion, a list keyed by label.
+def _restarts_here(
+    split: tuple | None,
+    item: dict,
+    last: int | None,
+    restarts: list[tuple[str, int]],
+) -> bool:
+    """Return whether a group's label is the next restart of the marks."""
+    return (
+        split is not None
+        and bool(restarts)
+        and split[0].isdigit()
+        and str(int(split[0])) == restarts[0][0]
+        and item["page"] >= restarts[0][1]
+        and _starts_again(split[0], last)
+    )
+
+
+def _labelled_parts(
+    item: dict,
+    last: int | None,
+    restarts: list[tuple[str, int]],
+    marked: dict[int, set[int]],
+    opening: tuple[int, int] | None,
+    taken: frozenset[int],
+) -> list[dict]:
+    """Return the items of one footnote group, cut at its inner labels.
+
+    The series the inner labels go on from is the one the start of the
+    group leaves: its own label when that label starts a note, else the
+    last label before it. Every part after the first starts with a
+    label :func:`inline_labels` proved.
+
+    :param item: The item of the group.
+    :param last: The last number that started a note.
+    :param restarts: The restarts not taken yet.
+    :param marked: :func:`mark_pages`.
+    :param opening: :func:`_opening_mark`, while :func:`_opens` may
+        take it.
+    :param taken: The numbers a later group of the page or the next
+        starts with.
+    :rtype: list[dict]
+    """
+    group = item["group"]
+    if group.get("kind") in (FIGURE, "table"):
+        return [item]
+    text = group.get("text") or ""
+    split = split_label(group)
+    start = 0
+    if (
+        split
+        and split[0].isdigit()
+        and (
+            _restarts_here(split, item, last, restarts)
+            or _opens(split, item, last, opening)
+            or _is_next_label(split[0], last)
+            or _is_marked_label(split[0], last, item["page"], marked)
+        )
+    ):
+        last = int(split[0])
+        start = len(text) - len(split[1])
+    cuts = inline_labels(text, start, last, item["page"], marked, taken)
+    return _cut(item, cuts) if cuts else [item]
+
+
+def _walk(
+    document: dict, flow: list[dict], spent: int = 0
+) -> tuple[list, dict]:
+    """Return the footnotes of a flow, a list keyed by label.
 
     A group that starts with a label starts a footnote. A group with no
     label goes on with the footnote before it: the first footnote group
@@ -520,68 +906,323 @@ def footnotes(document: dict) -> list[dict]:
     (:func:`mark_restarts`), on the page of that mark or later, so the
     first note of a dissent numbered from 1 is a note and not the rest
     of the last note of the majority, and a continued note that starts
-    with a small number ("3 Am. Jur. 2d", "1 U.S.C. 1") stays text. It is joined to the
+    with a small number ("3 Am. Jur. 2d", "1 U.S.C. 1") stays text. A
+    number more than ``LABEL_STEP`` past the last label starts a
+    footnote only where the body cites it (:func:`_is_marked_label`),
+    so one label the engines missed does not end the series, and a
+    label inside a group cuts the group there (:func:`inline_labels`),
+    so the notes the engines read as one block are notes. No group
+    of a footnote is a heading (:func:`_plain_note`), and the first mark of
+    the body starts the opinion's own series after the notes of the
+    opinion before it (:func:`_opening_mark`). A group
+    with no label is joined to the
     last paragraph of that footnote by the rule of :func:`body`, or it
     is a paragraph of its own. A group before any label has no footnote
     to go on with, so it is a footnote with ``label`` None, and no text
     goes away.
 
     :param document: The ensemble document.
+    :param flow: The footnote flow, or a part of it (:func:`footnotes`).
+    :param spent: How many restarts of the body marks the flow before
+        this part took.
+    :returns: The notes ``[{"label", "pages", "paragraphs"}]`` in
+        reading order, and how the walk went, in indexes of the flow:
+        ``starts`` (where each note starts), ``breaks`` (per note,
+        where each later paragraph of it starts), ``restarted`` (each
+        group that took a restart), and ``opened``, the index of the
+        note :func:`_opens` took, or None.
+    """
+    notes: list[dict] = []
+    starts: list[int] = []
+    breaks: list[list[int]] = []
+    opened = None
+    last_number = None
+    before = None
+    restarts = mark_restarts(document)[spent:]
+    restarted: list[int] = []
+    marked = mark_pages(document)
+    opening = _opening_mark(document)
+    own = _own_labels(flow)
+    last_page = None
+    for index, whole in enumerate(flow):
+        if "group" not in whole:
+            before = whole
+            continue
+        whole = _plain_note(whole)
+        taken = frozenset(
+            number
+            for at, number, page in own
+            if at > index and page in (whole["page"], whole["page"] + 1)
+        )
+        for at, item in enumerate(
+            _labelled_parts(
+                whole,
+                last_number,
+                restarts,
+                marked,
+                opening
+                if _is_foreign(last_number, last_page, marked)
+                else None,
+                taken,
+            )
+        ):
+            split = split_label(item["group"])
+            # A note starts on the page of its mark, so a group on a
+            # page before the restart mark is no restart: it is the rest
+            # of a note that starts with the same number ("1 U.S.C. 1").
+            again = _restarts_here(split, item, last_number, restarts)
+            opens = _opens(
+                split,
+                item,
+                last_number,
+                opening
+                if _is_foreign(last_number, last_page, marked)
+                else None,
+            )
+            if split and (
+                at > 0
+                or again
+                or opens
+                or _is_next_label(split[0], last_number)
+                or _is_marked_label(
+                    split[0], last_number, item["page"], marked
+                )
+            ):
+                if again:
+                    restarts.pop(0)
+                    restarted.append(index)
+                if opens and at == 0 and opened is None:
+                    opened = len(notes)
+                label, text, marks = split
+                if label.isdigit():
+                    last_number = int(label)
+                    last_page = item["page"]
+                    if (
+                        opening
+                        and last_number == opening[0]
+                        and item["page"] >= opening[1]
+                    ):
+                        # The first note of the opinion has started.
+                        opening = None
+                starts.append(index)
+                breaks.append([])
+                notes.append(
+                    {
+                        "label": label,
+                        "pages": [item["page"]],
+                        "paragraphs": [_paragraph(item, text, marks)],
+                    }
+                )
+            elif not notes:
+                starts.append(index)
+                breaks.append([])
+                notes.append(
+                    {
+                        "label": None,
+                        "pages": [item["page"]],
+                        "paragraphs": [_paragraph(item)],
+                    }
+                )
+            else:
+                note = notes[-1]
+                edge = _joins(before, item)
+                if edge:
+                    _append(note["paragraphs"][-1], item, edge)
+                else:
+                    note["paragraphs"].append(_paragraph(item))
+                    breaks[-1].append(index)
+                if item["page"] != note["pages"][-1]:
+                    note["pages"].append(item["page"])
+            before = item
+    return notes, {
+        "starts": starts,
+        "breaks": breaks,
+        "restarted": restarted,
+        "opened": opened,
+    }
+
+
+def _first_page(document: dict) -> tuple[int | None, bool]:
+    """Return the first page of an opinion, and whether a neighbour
+    opinion has text on it (a drop its mask took)."""
+    pages = document.get("pages") or []
+    if not pages:
+        return None, False
+    shared = any(
+        entry.get("reason") == OUTSIDE
+        for entry in pages[0].get("dropped") or []
+    )
+    return pages[0].get("page_in_opinion"), shared
+
+
+def _foreign(
+    notes: list[dict],
+    opened: int | None,
+    document: dict,
+) -> int:
+    """Return how many notes at the start are the opinion before's (#457).
+
+    An opinion that starts in the middle of a page has the last
+    footnotes of the opinion before at the foot of its first page. They
+    are the notes of that page alone, before the opinion's first own
+    note, with a number the body does not cite on that page, and one of
+    two things proves them: the opinion's own series opens after them
+    with a step back to the body's first mark (:func:`_opens`), or the
+    number is past ``LABEL_STEP``, which no first note of an opinion
+    is, on a page that holds text of a neighbour opinion. The rest of
+    a note of the page before, a first group with no label, goes with a
+    numbered note after it, and by itself on such a page when it starts
+    in the middle of a sentence (a lowercase letter): the first note of
+    an opinion starts one.
+
+    A wrong take loses a note, so every doubt keeps it: a small number
+    with no step back after it may be the opinion's own note 1 whose
+    mark no engine read, a note that goes on to the next page is no
+    note of the opinion before, and a symbol note ends the take, since
+    the body's symbol marks are not read (a judge sitting by
+    designation is a note of a first page).
+
+    :param notes: The notes of the whole flow (:func:`_walk`).
+    :param opened: The index of the note :func:`_opens` took, or None.
+    :param document: The ensemble document.
+    :returns: The count of the notes that are not the opinion's.
+    :rtype: int
+    """
+    first, shared = _first_page(document)
+    cited = mark_pages(document)
+    count = 0
+    for index, note in enumerate(notes if opened is None else notes[:opened]):
+        if note["pages"] != [first]:
+            break
+        label = note["label"]
+        if label is None:
+            if shared and _LOWER_START.match(note["paragraphs"][0]["text"]):
+                count = index + 1
+            continue
+        if not label.isdigit():
+            break
+        if first in cited.get(int(label), set()):
+            break
+        if opened is None and not (shared and int(label) > LABEL_STEP):
+            break
+        count = index + 1
+    return count
+
+
+def _own_inside(
+    flow: list[dict], notes: list[dict], walk: dict, count: int, document: dict
+) -> list[int]:
+    """Return where a taken note may hold text of the opinion itself.
+
+    Two doubts, each an index of the flow at which the take must end:
+
+    - A group that starts with a label of its own
+      (:func:`_own_labels`) and whose number may be the opinion's first
+      note: below the label :func:`_opens` took, or, with none taken,
+      below the body's first mark, or 1 with no mark at all. A step
+      back the marks did not prove ("1. One." under note 26, its mark
+      unread) went into the note above it. A higher number is a point
+      of the foreign note ("2. whether ..."), and cutting there would
+      make a note of it that takes the opinion's own notes.
+    - A new paragraph of the last taken note. The opinion's first note
+      follows the last foreign one, and with its label unread ("1This
+      case") it is a paragraph of that note, as a second paragraph of
+      the foreign note is: the doubt keeps it.
+
+    :param flow: The footnote flow.
+    :param notes: The notes of the whole flow.
+    :param walk: How :func:`_walk` went over it.
+    :param count: How many notes :func:`_foreign` took.
+    :param document: The ensemble document.
+    :returns: The indexes, in order.
+    :rtype: list[int]
+    """
+    starts = walk["starts"]
+    heads = set(starts[:count])
+    opening = _opening_mark(document)
+    if walk["opened"] is not None:
+        below = int(notes[walk["opened"]]["label"])
+    else:
+        below = opening[0] if opening else 2
+    found = [
+        at
+        for at, number, _ in _own_labels(flow)
+        if at > starts[0] and at not in heads and number < below
+    ]
+    return sorted({*found, *walk["breaks"][count - 1]})
+
+
+def _split_notes(document: dict) -> tuple[list[dict], list[dict]]:
+    """Return the opinion's footnotes, and the ones of the opinion
+    before that its first page holds (:func:`_foreign`).
+
+    The opinion's own are the notes of the flow after the foreign ones,
+    walked again: with no series before it, the first own label starts
+    one by itself. The flow is cut before the first group of a taken
+    note that may be the opinion's own (:func:`_own_inside`). The
+    restarts of the body marks the flow before the cut took are spent
+    for the second walk too, or a rest of a note that starts with a
+    small number would take one.
+    """
+    flow = _flow(document, FOOTNOTE_SECTION)
+    notes, walk = _walk(document, flow)
+    starts = walk["starts"]
+    count = _foreign(notes, walk["opened"], document)
+    # Two notes cut from one group are one piece of the flow: the cut
+    # is between groups, so the group stays whole with the opinion.
+    while 0 < count < len(notes) and starts[count] == starts[count - 1]:
+        count -= 1
+    if not count:
+        return notes, []
+    cut = starts[count] if count < len(notes) else len(flow)
+    foreign = notes[:count]
+    inside = [
+        at
+        for at in _own_inside(flow, notes, walk, count, document)
+        if at < cut
+    ]
+    if inside:
+        cut = inside[0]
+        foreign = _walk(document, flow[:cut])[0]
+    spent = sum(1 for at in walk["restarted"] if at <= cut)
+    return _walk(document, flow[cut:], spent)[0], foreign
+
+
+def footnotes(document: dict) -> list[dict]:
+    """Return the footnotes of an opinion, a list keyed by label.
+
+    The rules of a label are :func:`_walk`'s. The last footnotes of the
+    opinion before, at the foot of a first page it ends on, are no
+    footnotes of this opinion (:func:`_foreign`, join rule 4, #457).
+
+    :param document: The ensemble document.
     :returns: ``[{"label", "pages", "paragraphs"}]``, in reading order.
     :rtype: list[dict]
     """
-    notes: list[dict] = []
-    last_number = None
-    before = None
-    restarts = mark_restarts(document)
-    for item in _flow(document, FOOTNOTE_SECTION):
-        if "group" not in item:
-            before = item
-            continue
-        split = split_label(item["group"])
-        # A note starts on the page of its mark, so a group on a page
-        # before the restart mark is no restart: it is the rest of a
-        # note that starts with the same number ("1 U.S.C. 1").
-        again = (
-            split is not None
-            and bool(restarts)
-            and split[0].isdigit()
-            and str(int(split[0])) == restarts[0][0]
-            and item["page"] >= restarts[0][1]
-            and _starts_again(split[0], last_number)
-        )
-        if split and (again or _is_next_label(split[0], last_number)):
-            if again:
-                restarts.pop(0)
-            label, text, marks = split
-            if label.isdigit():
-                last_number = int(label)
-            notes.append(
-                {
-                    "label": label,
-                    "pages": [item["page"]],
-                    "paragraphs": [_paragraph(item, text, marks)],
-                }
-            )
-        elif not notes:
-            notes.append(
-                {
-                    "label": None,
-                    "pages": [item["page"]],
-                    "paragraphs": [_paragraph(item)],
-                }
-            )
-        else:
-            note = notes[-1]
-            edge = _joins(before, item)
-            if edge:
-                _append(note["paragraphs"][-1], item, edge)
-            else:
-                note["paragraphs"].append(_paragraph(item))
-            if item["page"] != note["pages"][-1]:
-                note["pages"].append(item["page"])
-        before = item
-    return notes
+    return _split_notes(document)[0]
+
+
+def foreign_footnotes(document: dict) -> list[dict]:
+    """Return the footnotes the first page holds of the opinion before.
+
+    They leave the footnotes and stay in the approved object as plain
+    text, so no text of the document goes away and a wrong take can be
+    read there. No geometry and no mark: nothing builds from them.
+
+    :param document: The ensemble document.
+    :returns: ``[{"label", "pages", "text"}]``, in reading order.
+    :rtype: list[dict]
+    """
+    return [
+        {
+            "label": note["label"],
+            "pages": list(note["pages"]),
+            "text": "\n".join(
+                paragraph.get("text") or "" for paragraph in note["paragraphs"]
+            ),
+        }
+        for note in _split_notes(document)[1]
+    ]
 
 
 def page_table(document: dict, printed: dict[int, str]) -> list[dict]:
@@ -649,4 +1290,5 @@ def approved_document(
         "pages": page_table(document, printed),
         "body": body(document),
         "footnotes": footnotes(document),
+        "foreign_footnotes": foreign_footnotes(document),
     }

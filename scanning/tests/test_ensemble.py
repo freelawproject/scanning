@@ -29,9 +29,17 @@ from django.core.management.base import CommandError
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
-from scanning import ensemble, markup, opinion_ocr, opinion_pdf, views_process
+from scanning import (
+    ensemble,
+    markup,
+    opinion_ocr,
+    opinion_pdf,
+    views_process,
+)
+from scanning import paragraphs as approved_text
 from scanning.factories import ScanFactory
 from scanning.models import (
+    DISMISSABLE_OPINION_CHECKS,
     ApplyRun,
     Issue,
     Opinion,
@@ -1730,6 +1738,57 @@ class TestTheVote(TestCase):
         self.assertTrue(tokens[1].get("majority"))
         self.assertFalse(tokens[1].get("low_confidence"))
         self.assertEqual(disputed, 0)
+
+    def test_the_reporter_join_is_the_longest_window_that_names_one(self):
+        """The join grows a run of words one at a time and stops where no
+        name can start, and answers what trying every window of two to
+        four words answered: the longest run that is a name, with what
+        may follow it."""
+
+        def every_window(words):
+            out, index = [], 0
+            while index < len(words):
+                for size in range(
+                    min(ensemble._REPORTER_WORDS, len(words) - index), 1, -1
+                ):
+                    if ensemble._reporter(
+                        " ".join(words[index : index + size])
+                    ):
+                        out.append(" ".join(words[index : index + size]))
+                        index += size
+                        break
+                else:
+                    out.append(words[index])
+                    index += 1
+            return out
+
+        for text in (
+            "131 L. Ed. 2d 490",
+            "115 S. Ct. 1555, 131 L. Ed. 2d, 490",
+            "the court held that N. Y. S. 3d ; here",
+            "F. Supp. 3d ) and F. App'x x",
+            "L. Ed. 2d , the rest",
+            "U.S. , So. 3d So. 2d",
+            "Ill. App. 3d is not on the list",
+            "the the the",
+        ):
+            words = text.split()
+            self.assertEqual(
+                ensemble._join_reporters(words), every_window(words), text
+            )
+
+    def test_the_key_of_a_text_is_cached(self):
+        """A rebuild keys the same texts again and again: the second
+        call of the same text is a hit."""
+        ensemble.compare_text.cache_clear()
+        ensemble.compare_text("131 L. Ed. 2d 490")
+        ensemble.compare_text("131 L. Ed. 2d 490")
+
+        self.assertEqual(ensemble.compare_text.cache_info().hits, 1)
+        self.assertEqual(
+            ensemble.compare_text("131 L. Ed. 2d 490", hyphen_gaps=False),
+            ensemble.compare_text("131 L.Ed.2d 490", hyphen_gaps=False),
+        )
 
     def test_a_reporter_reads_alike_however_it_is_spaced(self):
         """#610: ``131 L. Ed. 2d 490`` (dots.mocr), ``131 L.Ed.2d 490``
@@ -3933,11 +3992,13 @@ def read_units(*specs) -> list[dict]:
     return units
 
 
-def engine_page(units_of_engine: list[dict], zones=(), quotes=()) -> dict:
+def engine_page(
+    units_of_engine: list[dict], zones=(), quotes=(), starts=()
+) -> dict:
     """One engine's page of an opinion document, for ``build_page``.
 
-    ``zones`` are the footnote zones and ``quotes`` the blockquote
-    zones, in points.
+    ``zones`` are the footnote zones, ``quotes`` the blockquote zones
+    and ``starts`` the syllabus zones, in points.
     """
     return {
         "page_in_opinion": 0,
@@ -3945,7 +4006,11 @@ def engine_page(units_of_engine: list[dict], zones=(), quotes=()) -> dict:
         "pdf_page": 2,
         "source": {"kind": "original", "pdf_page": 2},
         "frame": {"width_pt": WIDTH, "height_pt": HEIGHT},
-        "zones": {"footnotes": list(zones), "blockquotes": list(quotes)},
+        "zones": {
+            "footnotes": list(zones),
+            "blockquotes": list(quotes),
+            "syllabus": list(starts),
+        },
         "units": [
             {
                 "id": u["id"],
@@ -3963,11 +4028,11 @@ def engine_page(units_of_engine: list[dict], zones=(), quotes=()) -> dict:
     }
 
 
-def build(units, zones=(), quotes=()) -> dict:
+def build(units, zones=(), quotes=(), starts=()) -> dict:
     """The ensemble of one page read by the two engines of ``units``."""
     pages = {
         engine: engine_page(
-            [u for u in units if u["engine"] == engine], zones, quotes
+            [u for u in units if u["engine"] == engine], zones, quotes, starts
         )
         for engine in ("dots_mocr", "mistral_ocr")
     }
@@ -4136,7 +4201,8 @@ class TestTheTwoTexts(TestCase):
         )
         self.assertEqual(page["footnotes"], "1. left note")
         self.assertEqual(
-            page["zones"], {"footnotes": [FOOT_ZONE], "blockquotes": []}
+            page["zones"],
+            {"footnotes": [FOOT_ZONE], "blockquotes": [], "syllabus": []},
         )
 
     def test_without_a_zone_the_footnote_stays_in_the_body(self):
@@ -4264,7 +4330,11 @@ class TestTheFootnotesOfAnOpinion(EnsembleTestCase):
         self.assertEqual(page["footnotes"], "body B 2")
         self.assertEqual(
             page["zones"],
-            {"footnotes": [to_pt(self.BAND_B)], "blockquotes": []},
+            {
+                "footnotes": [to_pt(self.BAND_B)],
+                "blockquotes": [],
+                "syllabus": [],
+            },
         )
         # The first page masks its header, above the caption.
         self.assertEqual(document["pages"][0]["text"], "body A 1\n\nbody B 1")
@@ -4344,6 +4414,95 @@ class TestTheFootnotesOfAnOpinion(EnsembleTestCase):
         )
 
 
+class TestTheForeignFootnotesCard(TestTheFindings):
+    """The ``FOREIGN_FOOTNOTES`` card (#457): the page shows the notes
+    of the opinion before, and the approved text leaves them out."""
+
+    @staticmethod
+    def block(gid, text, section="footnotes", marks=()):
+        return {
+            "id": gid,
+            "text": text,
+            "column": "L",
+            "band": "body" if section == "text" else "footnotes",
+            "section": section,
+            "kind": "paragraph",
+            "marks": list(marks),
+        }
+
+    def shared_page(self, *notes, cited="1"):
+        body = self.block(
+            0,
+            f"We affirm.{cited}",
+            section="text",
+            marks=[{"start": 10, "end": 10 + len(cited), "kind": "sup"}],
+        )
+        return page_of(
+            groups=[
+                body,
+                *(self.block(at + 1, text) for at, text in enumerate(notes)),
+            ]
+        )
+
+    def cards_of(self, page) -> list[OpinionFinding]:
+        ensemble.rebuild_findings(self.opinion, document_of(page))
+        return list(OpinionFinding.objects.filter(opinion=self.opinion))
+
+    def test_the_notes_of_the_opinion_before_are_a_warning(self):
+        (card,) = self.cards_of(
+            self.shared_page("25. See id.", "26. The last.", "1. One.")
+        )
+
+        self.assertEqual(card.check_name, OpinionCheck.FOREIGN_FOOTNOTES)
+        self.assertEqual(card.page_in_opinion, 0)
+        self.assertEqual(card.severity, Issue.Severity.WARNING)
+        self.assertIn("footnotes 25, 26 belong", card.message)
+        self.assertIn("leave them out", card.message)
+
+    def test_the_card_names_the_notes_the_approved_text_leaves_out(self):
+        """One rule: the labels of the card are the notes
+        ``paragraphs.foreign_footnotes`` takes."""
+        page = self.shared_page("of the rule.", "26. The last.", "1. One.")
+
+        (card,) = self.cards_of(page)
+
+        self.assertEqual(
+            [
+                n["label"]
+                for n in approved_text.foreign_footnotes(document_of(page))
+            ],
+            [None, "26"],
+        )
+        self.assertIn(
+            "the end of a footnote of the page before and footnote 26 belong",
+            card.message,
+        )
+
+    def test_one_note_is_named_in_the_singular(self):
+        (card,) = self.cards_of(self.shared_page("26. The last.", "1. One."))
+
+        self.assertIn("footnote 26 belongs to the opinion", card.message)
+        self.assertIn("leave it out", card.message)
+
+    def test_a_page_with_its_own_notes_alone_has_no_card(self):
+        self.assertEqual(self.cards_of(self.shared_page("1. One.")), [])
+
+    def test_the_card_is_dismissed_like_any_warning(self):
+        dismissal = OpinionFindingDismissal.objects.create(
+            opinion=self.opinion,
+            page_in_opinion=0,
+            check_name=OpinionCheck.FOREIGN_FOOTNOTES,
+        )
+
+        (card,) = self.cards_of(self.shared_page("26. The last.", "1. One."))
+
+        self.assertEqual(card.dismissal_id, dismissal.pk)
+        self.assertIn(OpinionCheck.FOREIGN_FOOTNOTES, ensemble.ENSEMBLE_CHECKS)
+        self.assertIn(
+            OpinionCheck.FOREIGN_FOOTNOTES, DISMISSABLE_OPINION_CHECKS
+        )
+
+
 class TestTheFootnoteCard(TestTheFindings):
     def test_a_doubt_is_its_own_card(self):
         cards = self.rebuild(footnote_doubt=1)
@@ -4358,6 +4517,7 @@ class TestTheFootnoteCard(TestTheFindings):
                 page_of(
                     groups=[
                         {
+                            "id": 0,
                             "footnote_doubt": True,
                             "footnote_by": ["mistral_ocr", "dots_mocr"],
                         }
@@ -4383,6 +4543,66 @@ class TestTheFootnoteCard(TestTheFindings):
 
     def test_the_check_is_the_rebuild_s_own(self):
         self.assertIn(OpinionCheck.FOOTNOTE_UNSURE, ensemble.ENSEMBLE_CHECKS)
+
+
+class TestTheSyllabusCard(TestTheFindings):
+    """The ``SYLLABUS_UNSURE`` card (#518): a warning where the box and
+    the heading disagree, and a log line."""
+
+    def doubted(self, *doubts) -> list[OpinionFinding]:
+        page = page_of(syllabus_doubt=len(doubts))
+        page["syllabus_doubt"] = list(doubts)
+        with self.assertLogs("scanning.ensemble", level="ERROR"):
+            ensemble.rebuild_findings(self.opinion, document_of(page))
+        return list(OpinionFinding.objects.filter(opinion=self.opinion))
+
+    def test_a_heading_with_no_box_is_a_warning(self):
+        cards = self.doubted({"doubt": "heading", "text": "Syllabus"})
+
+        self.assertEqual([c.check_name for c in cards], ["syllabus_unsure"])
+        self.assertEqual(cards[0].severity, Issue.Severity.WARNING)
+        self.assertEqual(cards[0].page_in_opinion, 0)
+        self.assertIn(
+            'The heading "Syllabus" has no SYLLABUS detection',
+            cards[0].message,
+        )
+
+    def test_a_box_on_other_words_names_them(self):
+        cards = self.doubted({"doubt": "box", "text": "Ford is global ..."})
+
+        self.assertIn(
+            'A SYLLABUS detection sits on "Ford is global ..."',
+            cards[0].message,
+        )
+
+    def test_a_box_over_no_block_says_so(self):
+        cards = self.doubted({"doubt": "box", "text": ""})
+
+        self.assertIn("covers no block of text", cards[0].message)
+
+    def test_no_doubt_is_no_card(self):
+        cards = self.rebuild()
+
+        self.assertEqual(cards, [])
+
+    def test_a_standing_dismissal_mutes_the_card_and_the_log(self):
+        dismissal = OpinionFindingDismissal.objects.create(
+            opinion=self.opinion,
+            page_in_opinion=0,
+            check_name=OpinionCheck.SYLLABUS_UNSURE,
+        )
+        page = page_of(syllabus_doubt=1)
+        page["syllabus_doubt"] = [{"doubt": "heading", "text": "Syllabus"}]
+
+        with self.assertNoLogs("scanning.ensemble", level="ERROR"):
+            ensemble.rebuild_findings(self.opinion, document_of(page))
+
+        card = OpinionFinding.objects.get(opinion=self.opinion)
+        self.assertEqual(card.dismissal_id, dismissal.pk)
+
+    def test_the_check_is_the_rebuild_s_own_and_dismissable(self):
+        self.assertIn(OpinionCheck.SYLLABUS_UNSURE, ensemble.ENSEMBLE_CHECKS)
+        self.assertIn(OpinionCheck.SYLLABUS_UNSURE, DISMISSABLE_OPINION_CHECKS)
 
 
 class TestTheBracketToken(EnsembleTestCase):
@@ -5021,6 +5241,179 @@ def paragraphs(*specs) -> list[dict]:
     return units
 
 
+class TestTheSyllabusStart(TestCase):
+    """``ensemble.syllabus_start`` (#518): the zone stamps the body
+    group under it, and the stamp names the start alone."""
+
+    HEADING = (50, 100, 300, 120)
+    FIRST = (50, 125, 300, 300)
+
+    def test_the_group_under_the_zone_is_stamped(self):
+        page = build(
+            paragraphs(
+                (self.HEADING, "Syllabus *", ("heading", "heading")),
+                (self.FIRST, "The company is global."),
+            ),
+            starts=[zone_over(self.HEADING)],
+        )
+
+        self.assertEqual(
+            [g["syllabus_start"] for g in page["groups"]], [True, False]
+        )
+        self.assertEqual(page["zones"]["syllabus"], [zone_over(self.HEADING)])
+
+    def test_a_tall_zone_stamps_its_first_group_alone(self):
+        """A curator's box over the heading and the paragraphs under
+        it opens one run: a stamp on each would part the paragraphs."""
+        page = build(
+            paragraphs(
+                (self.HEADING, "Syllabus *", ("heading", "heading")),
+                (self.FIRST, "The company is global."),
+            ),
+            starts=[zone_over(self.HEADING, self.FIRST)],
+        )
+
+        self.assertEqual(
+            [g["syllabus_start"] for g in page["groups"]], [True, False]
+        )
+
+    def test_a_dropped_opener_passes_the_stamp_to_the_next_kept_group(self):
+        """A stray mark a redaction takes, under a box taller than the
+        heading: the kept heading under it opens the run."""
+        stray = (50, 95, 300, 99)
+        page = build(
+            paragraphs(
+                (
+                    stray,
+                    "x",
+                    ("paragraph", "paragraph"),
+                    {"reason": "redaction"},
+                ),
+                (self.HEADING, "Syllabus *", ("heading", "heading")),
+                (self.FIRST, "The company is global."),
+            ),
+            starts=[zone_over(stray, self.HEADING)],
+        )
+
+        self.assertEqual(
+            [(g["text"], g["syllabus_start"]) for g in page["groups"]],
+            [("Syllabus *", True), ("The company is global.", False)],
+        )
+        self.assertEqual(page["syllabus_doubt"], [])
+
+    def test_two_zones_are_judged_apart(self):
+        """A page two cases share: the zone that stamped nothing is a
+        doubt although the other stamped the heading."""
+        page = build(
+            paragraphs(
+                (self.HEADING, "Syllabus *", ("heading", "heading")),
+                (self.FIRST, "The company is global."),
+            ),
+            starts=[zone_over(self.HEADING), [400.0, 600.0, 500.0, 620.0]],
+        )
+
+        self.assertEqual(
+            [g["syllabus_start"] for g in page["groups"]], [True, False]
+        )
+        self.assertEqual(
+            page["syllabus_doubt"], [{"doubt": "box", "text": ""}]
+        )
+
+    def test_a_box_on_the_heading_is_no_doubt(self):
+        page = build(
+            paragraphs(
+                (self.HEADING, "Syllabus *", ("heading", "heading")),
+                (self.FIRST, "The company is global."),
+            ),
+            starts=[zone_over(self.HEADING)],
+        )
+
+        self.assertEqual(page["syllabus_doubt"], [])
+        self.assertEqual(page["counts"]["syllabus_doubt"], 0)
+
+    def test_a_box_on_other_words_is_a_doubt(self):
+        page = build(
+            paragraphs(
+                (self.HEADING, "Summary", ("heading", "heading")),
+                (self.FIRST, "The company is global."),
+            ),
+            starts=[zone_over(self.FIRST)],
+        )
+
+        self.assertEqual(
+            page["syllabus_doubt"],
+            [{"doubt": "box", "text": "The company is global."}],
+        )
+        self.assertEqual(page["counts"]["syllabus_doubt"], 1)
+
+    def test_a_syllabus_heading_with_no_box_is_a_doubt(self):
+        page = build(
+            paragraphs(
+                (
+                    self.HEADING,
+                    "Syllabus by the Court",
+                    ("heading", "heading"),
+                ),
+                (self.FIRST, "The company is global."),
+            )
+        )
+
+        self.assertEqual(
+            page["syllabus_doubt"],
+            [{"doubt": "heading", "text": "Syllabus by the Court"}],
+        )
+
+    def test_a_box_over_no_block_is_a_doubt(self):
+        page = build(
+            paragraphs((self.FIRST, "The company is global.")),
+            starts=[[400.0, 600.0, 500.0, 620.0]],
+        )
+
+        self.assertEqual(
+            page["syllabus_doubt"], [{"doubt": "box", "text": ""}]
+        )
+
+    def test_without_a_zone_no_group_is_stamped(self):
+        page = build(
+            paragraphs(
+                (self.HEADING, "Syllabus *", ("heading", "heading")),
+                (self.FIRST, "The company is global."),
+            )
+        )
+
+        self.assertEqual(
+            [g["syllabus_start"] for g in page["groups"]], [False, False]
+        )
+        self.assertEqual(page["zones"]["syllabus"], [])
+
+    def test_a_footnote_is_never_a_syllabus(self):
+        note = (50, 600, 300, 700)
+        page = build(
+            read_units((note, "1. a note")),
+            zones=[FOOT_ZONE],
+            starts=[zone_over(note)],
+        )
+
+        self.assertEqual(page["groups"][0]["section"], ensemble.FOOTNOTES)
+        self.assertFalse(page["groups"][0]["syllabus_start"])
+
+    def test_the_share_is_of_the_group(self):
+        group = ensemble.align_page(
+            read_units((self.FIRST, "The company is global.")),
+            WIDTH,
+            HEIGHT,
+        )[0]
+        group["section"] = ensemble.BODY
+        # A one-line zone over the first line of a long paragraph: the
+        # box the model draws over a heading never covers a paragraph.
+        thin = [50.0, 125.0, 300.0, 140.0]
+
+        self.assertFalse(ensemble.syllabus_start(group, [thin]))
+        self.assertTrue(
+            ensemble.syllabus_start(group, [zone_over(self.FIRST)])
+        )
+
+
 class TestTheQuotedRule(TestCase):
     """``ensemble.quoted``: the zone decides, the group goes whole."""
 
@@ -5396,6 +5789,60 @@ class TestTheLevel(TestCase):
                 n_low_confidence=1,
             ),
             ensemble.BLOCKING,
+        )
+
+    def test_an_open_word_of_punctuation_or_capitals_alone_warns(self):
+        """The letters of the three readings agree; only the mark after
+        the word, or its capitals, differ (``blocking_types.MINOR``)."""
+        from scanning.tests.test_blocking_review import read
+
+        for texts in (
+            (
+                "the court held, that x",
+                "the court held. that x",
+                "the court held; that x",
+            ),
+            ("a COURT b", "a Court b", "a court b"),
+        ):
+            group = read(*texts)
+            self.assertEqual(group["n_low_confidence"], 1, texts)
+            self.assertEqual(
+                ensemble.disagreement_level(group, 3), ensemble.WARNING, texts
+            )
+
+    def test_a_minor_word_blocks_while_the_text_holds_the_odd_reading(self):
+        """dots.mocr, whose reading the text shows, read hold; the other
+        two read held: the reason is punctuation, but the text's word is
+        the odd one, so a person still picks."""
+        from scanning.tests.test_blocking_review import read
+
+        odd = read(
+            "the court hold; that x",
+            "the court held, that x",
+            "the court held. that x",
+        )
+        shown = read(
+            "the court held, that x",
+            "the court held. that x",
+            "the court hold; that x",
+        )
+
+        self.assertEqual(
+            ensemble.disagreement_level(odd, 3), ensemble.BLOCKING
+        )
+        self.assertEqual(
+            ensemble.disagreement_level(shown, 3), ensemble.WARNING
+        )
+
+    def test_an_open_word_of_other_letters_still_blocks(self):
+        from scanning.tests.test_blocking_review import read
+
+        group = read(
+            "the court held that", "the court heId that", "the court hold that"
+        )
+
+        self.assertEqual(
+            ensemble.disagreement_level(group, 3), ensemble.BLOCKING
         )
 
     def test_a_voted_group_every_word_settled_is_a_warning(self):
