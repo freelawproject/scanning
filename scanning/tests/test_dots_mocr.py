@@ -2101,9 +2101,11 @@ class TestKnownEnqueuePaths(ScanningTestCase):
                 ("scanning/jobs.py", "ensure_run_jobs"),
                 ("scanning/tagger.py", "ensure_run_jobs"),
                 # The tagger: one approved opinion per row (#272), from
-                # the button of the review page, and from the backlog
-                # command after a change of the weights (#573), a
-                # staff-run command like reread_failed_pages. No tick
+                # the approval of the text (#499) and the button of the
+                # review page, one helper in the view module, and from
+                # the backlog command after a change of the weights
+                # (#573), a staff-run command like reread_failed_pages.
+                # No tick
                 # pass, on purpose.
                 ("scanning/views_api.py", "ensure_tag_jobs"),
                 (
