@@ -20,7 +20,7 @@ from django.test import TestCase
 from django.urls import reverse
 
 from scanning import casebody, final_xml, markup, tagger
-from scanning.models import OpinionReviewStatus
+from scanning.models import OpinionReviewStatus, Reporter
 from scanning.tests.test_tagger import _S3Case
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
@@ -515,6 +515,19 @@ class TestTheCitations(TestCase):
         self.assertEqual(
             casebody.main_citation(578, "P.3d", 30), "578 P.3d 30"
         )
+
+    def test_eyecite_reads_the_citation_of_every_seeded_reporter(self):
+        """A reporter of the fixture with no name eyecite reads loses its
+        citation in CourtListener: ``253 CAL-RPTR-3D 883`` is dropped."""
+        seeded = pathlib.Path(casebody.__file__).parent / "fixtures"
+        reporters = json.loads((seeded / "reporters.json").read_text())
+        short_names = {row["fields"]["short_name"] for row in reporters}
+        for short_name in sorted(short_names | set(Reporter.CITE_MAP)):
+            citation = casebody.main_citation(
+                253, Reporter(short_name=short_name).cite_name, 883
+            )
+            with self.subTest(short_name=short_name):
+                self.assertEqual(casebody.full_citation(citation), citation)
 
 
 class TestTheMarks(TestCase):
