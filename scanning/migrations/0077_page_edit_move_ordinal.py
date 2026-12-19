@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('scanning', '0046_blockquote_list'),
+        ("scanning", "0076_foreign_footnotes"),
     ]
 
     operations = [
