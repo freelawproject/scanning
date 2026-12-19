@@ -18,9 +18,10 @@ from unittest.mock import patch
 
 from django.test import TestCase
 from django.urls import reverse
+from eyecite import get_citations
 
 from scanning import casebody, final_xml, markup, tagger
-from scanning.models import OpinionReviewStatus
+from scanning.models import OpinionReviewStatus, Reporter
 from scanning.tests.test_tagger import _S3Case
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
@@ -515,6 +516,26 @@ class TestTheCitations(TestCase):
         self.assertEqual(
             casebody.main_citation(578, "P.3d", 30), "578 P.3d 30"
         )
+
+    def test_eyecite_reads_the_citation_of_every_seeded_reporter(self):
+        """A reporter of the fixture with no name eyecite reads loses its
+        citation in CourtListener: ``253 CAL-RPTR-3D 883`` is dropped.
+
+        The name is the one reporters-db keeps for the edition, never a
+        variation of it: eyecite corrects a variation, and the citation
+        CourtListener stores would not be the one the XML printed."""
+        seeded = pathlib.Path(casebody.__file__).parent / "fixtures"
+        reporters = json.loads((seeded / "reporters.json").read_text())
+        short_names = {row["fields"]["short_name"] for row in reporters}
+        for short_name in sorted(short_names | set(Reporter.CITE_MAP)):
+            name = Reporter(short_name=short_name).cite_name
+            citation = casebody.main_citation(253, name, 883)
+            with self.subTest(short_name=short_name):
+                self.assertEqual(casebody.full_citation(citation), citation)
+                found = get_citations(citation)
+                self.assertEqual(
+                    [cite.corrected_reporter() for cite in found], [name]
+                )
 
 
 class TestTheMarks(TestCase):
