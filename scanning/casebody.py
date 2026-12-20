@@ -990,26 +990,65 @@ def _join_touching(
     return joined
 
 
-def _is_caption_block(paragraph: dict, rows: list[dict]) -> bool:
+def _leading_citation(paragraph: dict, rows: list[dict]) -> int:
+    """Return where a printed citation in front of the spans ends, or 0.
+
+    The engines can read a case's own citation and its caption as one
+    block (#716: ``38 Cal.App.5th 421 MISSIONARY GUADALUPANAS ...``, one
+    engine of three). The tagger leaves the citation out of the
+    ``party``, having no label for it, and a ``p`` that holds a
+    citation beside a tag is one CourtListener's importer does not
+    read. The untagged text before the first span is that citation when
+    it is one full citation (:func:`full_citation`) and holds no page
+    break and no ``sup`` mark, the tests :func:`citation_paragraphs`
+    puts a whole line to.
+
+    :param paragraph: A head-matter paragraph.
+    :param rows: Its spans in text order.
+    :returns: The offset of the first span, or 0 for no such citation.
+    :rtype: int
+    """
+    if not rows:
+        return 0
+    cut = rows[0]["start"]
+    head = (paragraph.get("text") or "")[:cut]
+    if not head.strip(_EDGE):
+        return 0
+    if any(e["offset"] < cut for e in paragraph.get("page_breaks") or []):
+        return 0
+    if any(
+        mark.get("kind") == markup.SUP and mark["start"] < cut
+        for mark in paragraph.get("marks") or []
+    ):
+        return 0
+    return cut if full_citation(head) else 0
+
+
+def _is_caption_block(
+    paragraph: dict, rows: list[dict], lead: int = 0
+) -> bool:
     """Return whether caption spans cover a paragraph between them.
 
     Two spans or more, every one of :data:`HEAD_MATTER_LABELS`, and
     only :data:`_EDGE` outside them: the engines read the caption lines
     as one block. A line where the spans leave words is a sentence, and
-    a ``heading`` beside a ``disposition`` is no caption.
+    a ``heading`` beside a ``disposition`` is no caption. With ``lead``,
+    the text before it is a printed citation (:func:`_leading_citation`)
+    and one span is enough: the cut is the citation and the caption.
 
     :param paragraph: A head-matter paragraph.
     :param rows: Its spans in text order.
+    :param lead: :func:`_leading_citation` of the paragraph.
     :rtype: bool
     """
-    if len(rows) < 2 or paragraph.get("blockquote"):
+    if len(rows) < (1 if lead else 2) or paragraph.get("blockquote"):
         return False
     if paragraph.get("kind") in (markup.TABLE, markup.LIST_ITEM):
         return False
     if any(row["label"] not in HEAD_MATTER_LABELS for row in rows):
         return False
     text = paragraph.get("text") or ""
-    at = 0
+    at = lead
     for row in rows:
         if text[at : row["start"]].strip(_EDGE):
             return False
@@ -1018,9 +1057,13 @@ def _is_caption_block(paragraph: dict, rows: list[dict]) -> bool:
 
 
 def _cut_caption_paragraph(
-    paragraph: dict, rows: list[dict]
-) -> list[tuple[dict, dict]]:
+    paragraph: dict, rows: list[dict], lead: int = 0
+) -> list[tuple[dict, dict | None]]:
     """Cut a caption block into one paragraph per span.
+
+    With ``lead``, the printed citation before it is a first piece with
+    no span (:func:`_leading_citation`), which :func:`citation_paragraphs`
+    then writes as a ``citation`` (#716).
 
     A piece runs from its span's start to the next span's start, so the
     punctuation after a span stays with it, less the space at its end.
@@ -1031,17 +1074,23 @@ def _cut_caption_paragraph(
 
     :param paragraph: A paragraph :func:`_is_caption_block` accepts.
     :param rows: Its spans in text order.
-    :returns: ``(piece, span)`` pairs, the span in the piece's offsets.
-    :rtype: list[tuple[dict, dict]]
+    :param lead: :func:`_leading_citation` of the paragraph.
+    :returns: ``(piece, span)`` pairs, the span in the piece's offsets,
+        None for the citation's piece.
+    :rtype: list[tuple[dict, dict | None]]
     """
     text = paragraph.get("text") or ""
     pages = paragraph.get("pages") or []
     breaks = sorted(
         paragraph.get("page_breaks") or [], key=lambda e: e["offset"]
     )
+    owners: list[dict | None] = list(rows)
     bounds = [0, *(row["start"] for row in rows[1:]), len(text)]
-    out = []
-    for row, start, end in zip(rows, bounds, bounds[1:], strict=False):
+    if lead:
+        owners = [None, *rows]
+        bounds = [0, lead, *bounds[1:]]
+    out: list[tuple[dict, dict | None]] = []
+    for row, start, end in zip(owners, bounds, bounds[1:], strict=False):
         piece = dict(paragraph)
         piece["text"] = text[start:end].rstrip()
         length = len(piece["text"])
@@ -1073,7 +1122,11 @@ def _cut_caption_paragraph(
         out.append(
             (
                 piece,
-                dict(row, start=row["start"] - start, end=row["end"] - start),
+                None
+                if row is None
+                else dict(
+                    row, start=row["start"] - start, end=row["end"] - start
+                ),
             )
         )
     return out
@@ -1098,7 +1151,8 @@ def repair_spans(
     4. A head-matter paragraph that caption spans cover is one
        paragraph per span (:func:`_cut_caption_paragraph`), so each is
        an element of ``casebody`` and the ``party`` run is one
-       ``parties``.
+       ``parties``. A printed citation in front of the spans is a
+       paragraph of its own (:func:`_leading_citation`, #716).
 
     Step 1 comes first, or step 4 writes the two halves of a cut word
     as two elements. The head matter is read again before step 4,
@@ -1129,9 +1183,11 @@ def repair_spans(
     new_spans: list[dict] = []
     for index, paragraph in enumerate(body):
         rows = by.get(index, [])
-        if index < split and _is_caption_block(paragraph, rows):
-            for piece, row in _cut_caption_paragraph(paragraph, rows):
-                new_spans.append(dict(row, paragraph=len(new_body)))
+        lead = _leading_citation(paragraph, rows) if index < split else 0
+        if index < split and _is_caption_block(paragraph, rows, lead):
+            for piece, row in _cut_caption_paragraph(paragraph, rows, lead):
+                if row is not None:
+                    new_spans.append(dict(row, paragraph=len(new_body)))
                 new_body.append(piece)
             continue
         new_spans.extend(dict(row, paragraph=len(new_body)) for row in rows)
