@@ -1923,6 +1923,96 @@ class TestTheCaptionCut(TestCase):
         )
         self.assertEqual(root.find("docketnumber").text, "No. 2D22-3459")
 
+    def test_a_citation_before_the_caption_is_a_citation(self):
+        # 3930/545079: the engines read "38 Cal.App.5th 421" and the
+        # first party as one block, and the tagger left the citation out.
+        text = "38 Cal.App.5th 421 MISSIONARY GUADALUPANAS, Appellant,"
+        approved_doc, spans = with_opinion(
+            para(text),
+            para("v."),
+            para("Michelle ROUILLARD, Respondent."),
+            spans=[
+                span(0, 19, 54, "party"),
+                span(1, 0, 2, "separator"),
+                span(2, 0, 31, "party"),
+            ],
+        )
+
+        _xml, root = build(approved_doc, *spans)
+
+        self.assertEqual(
+            [c.text for c in root.findall("citation")], ["38 Cal.App.5th 421"]
+        )
+        self.assertEqual(
+            [c.tag for c in head_of(root)], ["citation", "parties"]
+        )
+        self.assertEqual(
+            [c.tag for c in root.find("parties")],
+            ["party", "separator", "party"],
+        )
+        self.assertEqual(
+            root.find("parties/party").text,
+            "MISSIONARY GUADALUPANAS, Appellant,",
+        )
+
+    def test_a_citation_before_a_caption_in_one_block_comes_out_too(self):
+        text = "38 Cal.App.5th 421 ROE, Appellant, v. STATE, Respondent."
+        approved_doc, spans = with_opinion(
+            para(text),
+            spans=[
+                span(0, 19, 34, "party"),
+                span(0, 35, 37, "separator"),
+                span(0, 38, 56, "party"),
+            ],
+        )
+
+        _xml, root = build(approved_doc, *spans)
+
+        self.assertEqual(
+            [c.tag for c in head_of(root)], ["citation", "parties"]
+        )
+
+    def test_words_before_the_caption_that_are_no_citation_stay(self):
+        approved_doc, spans = with_opinion(
+            para("In the Matter of ROE, Appellant,"),
+            spans=[span(0, 17, 32, "party")],
+        )
+
+        _xml, root = build(approved_doc, *spans)
+
+        self.assertIsNone(root.find("citation"))
+        line = head_of(root)[0]
+        self.assertEqual(line.tag, "p")
+        self.assertEqual(line.find("party").text, "ROE, Appellant,")
+
+    def test_a_citation_with_a_page_break_inside_stays(self):
+        # Moved to the top, it would take its star number with it.
+        approved_doc, spans = with_opinion(
+            para(
+                "38 Cal.App.5th 421 ROE, Appellant,",
+                pages=(0, 1),
+                breaks=[(3, 1)],
+            ),
+            spans=[span(0, 19, 34, "party")],
+        )
+
+        _xml, root = build(approved_doc, *spans)
+
+        self.assertIsNone(root.find("citation"))
+
+    def test_a_citation_with_a_footnote_mark_stays(self):
+        approved_doc, spans = with_opinion(
+            para(
+                "38 Cal.App.5th 4211 ROE, Appellant,",
+                marks=[{"start": 18, "end": 19, "kind": "sup"}],
+            ),
+            spans=[span(0, 20, 35, "party")],
+        )
+
+        _xml, root = build(approved_doc, *spans)
+
+        self.assertIsNone(root.find("citation"))
+
     def test_a_caption_over_two_paragraphs_is_one_parties(self):
         # 3136/579: "UNITED STATES, Appellee v." then the other party.
         approved_doc, spans = with_opinion(
