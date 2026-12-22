@@ -10,6 +10,7 @@ the reading of a document, the rows, the rule, the card through the
 rebuild, and the backfill command.
 """
 
+import time
 from io import StringIO
 from unittest.mock import patch
 
@@ -146,6 +147,21 @@ class TestTheNote(ScanningTestCase):
         self.assertEqual(
             editorial.find_notes(text), [(0, editorial.MAX_NOTE_CHARS)]
         )
+
+    def test_the_words_of_a_bare_note_are_on_one_line(self):
+        self.assertEqual(
+            editorial.find_notes("Editors\n\nNote: This is nonprecedential."),
+            [],
+        )
+        # A bracketed note may break between its words, as before.
+        self.assertTrue(editorial.find_notes("[Editor's\nNote: x]"))
+
+    def test_a_long_indent_is_refused_at_once(self):
+        # One pass over the white space, however long the indent.
+        text = " " * 200_000 + "Body"
+        started = time.monotonic()
+        self.assertEqual(editorial.find_notes(text), [])
+        self.assertLess(time.monotonic() - started, 1.0)
 
     def test_a_bare_note_and_a_bracketed_one_are_both_found(self):
         bare = "Editor's Note: The table is on the next page."

@@ -79,19 +79,24 @@ from scanning.models import (
 
 logger = logging.getLogger(__name__)
 
-#: The words of an editor's note. The apostrophe is any of the three
-#: the engines write, or none, on either side of the ``s``.
-_WORDS = r"editor[’'`]?s[’'`]?\s+note"
+#: "Editor's", the first word of a note. The apostrophe is any of the
+#: three the engines write, or none, on either side of the ``s``.
+_EDITORS = r"editor[’'`]?s[’'`]?"
 
-#: An editor's note: from its opening bracket, wherever that is, or
-#: bare at the start of a line with a colon after it (#722), behind an
-#: asterisk or not. ``bare`` holds the words of the second form, so the
-#: note starts there and not at the white space before them.
-NOTE = re.compile(
-    r"\[\s*" + _WORDS + r"\b"
-    r"|^[ \t]*(?P<bare>\*?[ \t]*" + _WORDS + r"s?[ \t]*:)",
-    re.IGNORECASE | re.MULTILINE,
-)
+#: A bracketed note, from its opening bracket, wherever that is.
+_BRACKETED = r"\[\s*" + _EDITORS + r"\s+note\b"
+
+#: A bare note (#722): at the start of a line, behind an asterisk or
+#: not, with a colon after the words. The heading is on one line, so
+#: only spaces and tabs are between its words. The asterisk and the
+#: space after it are one optional group: two runs of white space side
+#: by side would try every split of a long indent before giving up.
+_BARE = r"^[ \t]*(?P<bare>(?:\*[ \t]*)?" + _EDITORS + r"[ \t]+notes?[ \t]*:)"
+
+#: An editor's note of either form. ``bare`` holds the words of the
+#: bare form, so the note starts there and not at the white space
+#: before them.
+NOTE = re.compile(_BRACKETED + "|" + _BARE, re.IGNORECASE | re.MULTILINE)
 
 #: How far past the opening bracket the closing one is looked for, and
 #: the most a bare note is. A note is one sentence; a bracket further
