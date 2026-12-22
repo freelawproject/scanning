@@ -148,6 +148,15 @@ class TestTheNote(ScanningTestCase):
             editorial.find_notes(text), [(0, editorial.MAX_NOTE_CHARS)]
         )
 
+    def test_a_bracketed_note_on_the_line_of_a_bare_one_is_its_own(self):
+        # The bracketed note runs past the line end to its bracket.
+        bare = "Editor's Note: first. "
+        text = bare + "[Editor's Note: second\ncontinued.]"
+        self.assertEqual(
+            editorial.find_notes(text),
+            [(0, len(bare)), (len(bare), len(text))],
+        )
+
     def test_the_words_of_a_bare_note_are_on_one_line(self):
         self.assertEqual(
             editorial.find_notes("Editors\n\nNote: This is nonprecedential."),

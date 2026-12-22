@@ -98,6 +98,10 @@ _BARE = r"^[ \t]*(?P<bare>(?:\*[ \t]*)?" + _EDITORS + r"[ \t]+notes?[ \t]*:)"
 #: before them.
 NOTE = re.compile(_BRACKETED + "|" + _BARE, re.IGNORECASE | re.MULTILINE)
 
+#: The opening of a bracketed note alone, which ends a bare note that
+#: shares its line.
+_OPENER = re.compile(_BRACKETED, re.IGNORECASE)
+
 #: How far past the opening bracket the closing one is looked for, and
 #: the most a bare note is. A note is one sentence; a bracket further
 #: on is another one's.
@@ -132,7 +136,9 @@ def find_notes(text: str) -> list[tuple[int, int]]:
     :returns: ``[(start, end)]``; empty when the text holds no note. A
         bracketed note runs from the opening bracket to the closing one
         included, a bare one from its first word (or its asterisk) to
-        the end of its line. Either stops :data:`MAX_NOTE_CHARS` past
+        the end of its line, or to a bracketed note that opens on that
+        line, which is a note of its own. Either stops
+        :data:`MAX_NOTE_CHARS` past
         its start (the end of the text at most) when its end is not
         found before that.
     :rtype: list[tuple[int, int]]
@@ -146,6 +152,8 @@ def find_notes(text: str) -> list[tuple[int, int]]:
         if bare:
             close = text.find("\n", match.end(), limit)
             end = close if close >= 0 else limit
+            if opener := _OPENER.search(text, match.end(), end):
+                end = opener.start()
         else:
             close = text.find("]", match.end(), limit)
             end = close + 1 if close >= 0 else limit
