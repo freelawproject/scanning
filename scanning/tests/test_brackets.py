@@ -460,6 +460,22 @@ class TestTheCard(ScanningTestCase):
         self.assertEqual(g1, [232.0, 1000.0, 283.0, 1030.0])
         self.assertEqual(g2, [232.0, 1000.0, 334.0, 1030.0])
 
+    def test_the_guess_of_a_long_token_is_its_whole_width(self):
+        token = "[10, 11, 12, 13, 14, 15, 16, 17, 18]"
+        reading = BracketReading(
+            x0=200.0,
+            y0=1000.0,
+            x1=800.0,
+            y1=1400.0,
+            numbers=list(range(10, 19)),
+            raw=token,
+        )
+        # 12.75 px a character for 36 characters.
+        self.assertEqual(
+            brackets._guess(reading, brackets.DEFAULT_SHAPE),
+            [232.0, 1000.0, 691.0, 1030.0],
+        )
+
     def test_the_shape_scales_with_the_readings_render(self):
         # A reading rendered at half the reference width gets a bracket
         # half the size, in its own pixels.
