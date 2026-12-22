@@ -97,6 +97,24 @@ class TestTheToken(ScanningTestCase):
     def test_a_pair(self):
         self.assertEqual(self.numbers("[1, 2] Double jeopardy"), (1, 2))
 
+    def test_a_list_of_three_or_more(self):
+        self.assertEqual(self.numbers("[10, 11, 12] The court"), (10, 11, 12))
+        self.assertEqual(self.numbers("[1,2,3,4] The court"), (1, 2, 3, 4))
+
+    def test_a_list_may_hold_a_range(self):
+        self.assertEqual(self.numbers("[1-3, 7] The court"), (1, 2, 3, 7))
+        self.assertEqual(self.numbers("[2, 4–6] The court"), (2, 4, 5, 6))
+
+    def test_a_list_is_refused_whole(self):
+        for text in (
+            "[1, 2, 120] A page number in the list",
+            "[3, 2, 4] A number below the one before",
+            "[1-3-5] A range off the end of a range",
+            "[0, 1, 2] Zero",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(self.numbers(text))
+
     def test_a_range_spans_every_number(self):
         self.assertEqual(self.numbers("[16-19] And when"), (16, 17, 18, 19))
 
