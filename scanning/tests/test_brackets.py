@@ -583,6 +583,13 @@ class TestTheLineTokens(ScanningTestCase):
         self.assertEqual(self.strip("[1, 2] Double")[0], "Double")
         self.assertEqual(self.strip("[3–5] Equitable")[0], "Equitable")
 
+    def test_a_list_of_three_or_more_goes_too(self):
+        self.assertEqual(
+            self.strip("[10, 11, 12] The court held."),
+            ("The court held.", ["[10, 11, 12]"]),
+        )
+        self.assertEqual(self.strip("[1-3, 7] Equitable")[0], "Equitable")
+
     def test_every_line_of_a_joined_block_loses_its_bracket(self):
         self.assertEqual(
             self.strip("II\n[4, 5] The Second.\n[6] The third."),
