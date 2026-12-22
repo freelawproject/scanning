@@ -13,6 +13,17 @@ readings, none covered (scan 15347 page 299, scan 15343 pages 631 and
 statute's "editor's note" writes no bracket, so the bracket keeps it
 out.
 
+**A note with no bracket is read where it opens a line** (#722). West
+also prints the note bare, ``Editor's Note: The preceding image
+contains the reference for footnotes 3, 4``, and sometimes behind an
+asterisk. The filter is then the place and the colon: the words open a
+line of the cell and a colon follows them. A court's "the editor's note
+to § 12" is inside a sentence and has no colon, so it stays out. Only
+"Editor" is read: a "Reporter's Note" is the court's own, in Kansas
+for the judges assigned to a case and in Vermont for the commentary on
+a rule. A bare note has no closing bracket, so it runs to the end of
+its line.
+
 **The other ``EDITORIAL`` text is not read here.** The model's
 ``EDITORIAL`` boxes also hold "See publication Words and Phrases for
 other judicial constructions and definitions", but that line is printed
@@ -68,12 +79,32 @@ from scanning.models import (
 
 logger = logging.getLogger(__name__)
 
-#: An editor's note, from its opening bracket. The apostrophe is any of
-#: the three the engines write, or none, on either side of the ``s``.
-NOTE = re.compile(r"\[\s*editor[’'`]?s[’'`]?\s+note\b", re.IGNORECASE)
+#: "Editor's", the first word of a note. The apostrophe is any of the
+#: three the engines write, or none, on either side of the ``s``.
+_EDITORS = r"editor[’'`]?s[’'`]?"
 
-#: How far past the opening bracket the closing one is looked for. A
-#: note is one sentence; a bracket further on is another one's.
+#: A bracketed note, from its opening bracket, wherever that is.
+_BRACKETED = r"\[\s*" + _EDITORS + r"\s+note\b"
+
+#: A bare note (#722): at the start of a line, behind an asterisk or
+#: not, with a colon after the words. The heading is on one line, so
+#: only spaces and tabs are between its words. The asterisk and the
+#: space after it are one optional group: two runs of white space side
+#: by side would try every split of a long indent before giving up.
+_BARE = r"^[ \t]*(?P<bare>(?:\*[ \t]*)?" + _EDITORS + r"[ \t]+notes?[ \t]*:)"
+
+#: An editor's note of either form. ``bare`` holds the words of the
+#: bare form, so the note starts there and not at the white space
+#: before them.
+NOTE = re.compile(_BRACKETED + "|" + _BARE, re.IGNORECASE | re.MULTILINE)
+
+#: The opening of a bracketed note alone, which ends a bare note that
+#: shares its line.
+_OPENER = re.compile(_BRACKETED, re.IGNORECASE)
+
+#: How far past the opening bracket the closing one is looked for, and
+#: the most a bare note is. A note is one sentence; a bracket further
+#: on is another one's.
 MAX_NOTE_CHARS = 400
 
 #: The label of the boxes this module compares itself with.
@@ -102,19 +133,30 @@ def find_notes(text: str) -> list[tuple[int, int]]:
     """Return where the editor's notes of a cell's text are.
 
     :param text: One cell's text.
-    :returns: ``[(start, end)]``, each from the opening bracket to the
-        closing one included, or to :data:`MAX_NOTE_CHARS` past the
-        opening one (the end of the text at most) when no closing
-        bracket follows; empty when the text holds no note.
+    :returns: ``[(start, end)]``; empty when the text holds no note. A
+        bracketed note runs from the opening bracket to the closing one
+        included, a bare one from its first word (or its asterisk) to
+        the end of its line, or to a bracketed note that opens on that
+        line, which is a note of its own. Either stops
+        :data:`MAX_NOTE_CHARS` past
+        its start (the end of the text at most) when its end is not
+        found before that.
     :rtype: list[tuple[int, int]]
     """
     spans = []
     position = 0
     while (match := NOTE.search(text, position)) is not None:
-        start = match.start()
+        bare = match.group("bare") is not None
+        start = match.start("bare") if bare else match.start()
         limit = min(len(text), start + MAX_NOTE_CHARS)
-        close = text.find("]", match.end(), limit)
-        end = close + 1 if close >= 0 else limit
+        if bare:
+            close = text.find("\n", match.end(), limit)
+            end = close if close >= 0 else limit
+            if opener := _OPENER.search(text, match.end(), end):
+                end = opener.start()
+        else:
+            close = text.find("]", match.end(), limit)
+            end = close + 1 if close >= 0 else limit
         spans.append((start, end))
         position = end
     return spans

@@ -10,6 +10,7 @@ the reading of a document, the rows, the rule, the card through the
 rebuild, and the backfill command.
 """
 
+import time
 from io import StringIO
 from unittest.mock import patch
 
@@ -95,10 +96,88 @@ class TestTheNote(ScanningTestCase):
         self.assertTrue(editorial.find_notes("[Editors Note: x]"))
         self.assertTrue(editorial.find_notes("[ EDITOR'S NOTE: x]"))
 
-    def test_a_note_with_no_bracket_is_not_read(self):
-        # A court that quotes a statute's annotation writes no bracket.
+    def test_a_note_inside_a_sentence_with_no_bracket_is_not_read(self):
+        # A court that quotes a statute's annotation writes no bracket,
+        # and writes it inside a sentence or with no colon.
+        for text in (
+            "The editor's note to § 12 says so.",
+            "See the Editor's Note: it says so.",
+            "Editor's note to § 12, which says so.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(editorial.find_notes(text), [])
+
+    def test_a_bare_note_that_opens_a_line_is_found_to_the_line_end(self):
+        note = "Editor's Note: The preceding image contains footnote 3"
+        for text, span in (
+            (note, (0, len(note))),
+            (note + "\nDefendants appealed.", (0, len(note))),
+            ("Body.\n" + note, (6, 6 + len(note))),
+            ("  " + note, (2, 2 + len(note))),
+            ("*" + note, (0, 1 + len(note))),
+            ("* " + note, (0, 2 + len(note))),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(editorial.find_notes(text), [span])
+
+    def test_the_bare_note_reads_the_apostrophes_and_the_plural(self):
+        for text in (
+            "Editor’s Note: x",
+            "Editors Note: x",
+            "EDITOR'S NOTE: x",
+            "Editor's Notes: x",
+            "Editor's Note : x",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(editorial.find_notes(text), [(0, len(text))])
+
+    def test_a_reporters_note_is_not_read(self):
+        # The court's own: Kansas for the judges assigned, Vermont for
+        # the commentary on a rule, and the Federal Circuit's head.
+        for text in (
+            "REPORTER'S NOTE: Judge Doe was appointed to hear the case.",
+            "Reporter's Notes—1989 Amendment, V.R.Cr.P. 11.",
+            "Federal Reporter\nNOTE: This disposition is nonprecedential.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(editorial.find_notes(text), [])
+
+    def test_a_bare_note_with_no_line_end_runs_to_the_cap(self):
+        text = "Editor's Note: " + "x" * 1000
         self.assertEqual(
-            editorial.find_notes("The editor's note to § 12 says so."), []
+            editorial.find_notes(text), [(0, editorial.MAX_NOTE_CHARS)]
+        )
+
+    def test_a_bracketed_note_on_the_line_of_a_bare_one_is_its_own(self):
+        # The bracketed note runs past the line end to its bracket.
+        bare = "Editor's Note: first. "
+        text = bare + "[Editor's Note: second\ncontinued.]"
+        self.assertEqual(
+            editorial.find_notes(text),
+            [(0, len(bare)), (len(bare), len(text))],
+        )
+
+    def test_the_words_of_a_bare_note_are_on_one_line(self):
+        self.assertEqual(
+            editorial.find_notes("Editors\n\nNote: This is nonprecedential."),
+            [],
+        )
+        # A bracketed note may break between its words, as before.
+        self.assertTrue(editorial.find_notes("[Editor's\nNote: x]"))
+
+    def test_a_long_indent_is_refused_at_once(self):
+        # One pass over the white space, however long the indent.
+        text = " " * 200_000 + "Body"
+        started = time.monotonic()
+        self.assertEqual(editorial.find_notes(text), [])
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_a_bare_note_and_a_bracketed_one_are_both_found(self):
+        bare = "Editor's Note: The table is on the next page."
+        text = bare + "\n" + NOTE
+        self.assertEqual(
+            editorial.find_notes(text),
+            [(0, len(bare)), (len(bare) + 1, len(text))],
         )
 
     def test_a_note_with_no_closing_bracket_runs_to_the_cap(self):
@@ -132,6 +211,15 @@ class TestReadDocument(ScanningTestCase):
         self.assertEqual(len(readings[0]), 1)
         reading = readings[0][0]
         self.assertEqual(reading.text, NOTE)
+        self.assertEqual(reading.bbox, (200.0, 400.0, 800.0, 650.0))
+
+    def test_a_bare_note_is_read_with_its_band(self):
+        note = "Editor's Note: The preceding image contains footnote 3"
+        text = note + "\n" + "x" * (len(note) - 1)
+        readings = editorial.read_document(document(page(0, text)))
+        self.assertEqual(len(readings[0]), 1)
+        reading = readings[0][0]
+        self.assertEqual(reading.text, note)
         self.assertEqual(reading.bbox, (200.0, 400.0, 800.0, 650.0))
 
     def test_a_cell_with_no_note_is_not_read(self):
