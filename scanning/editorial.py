@@ -13,6 +13,17 @@ readings, none covered (scan 15347 page 299, scan 15343 pages 631 and
 statute's "editor's note" writes no bracket, so the bracket keeps it
 out.
 
+**A note with no bracket is read where it opens a line** (#722). West
+also prints the note bare, ``Editor's Note: The preceding image
+contains the reference for footnotes 3, 4``, and sometimes behind an
+asterisk. The filter is then the place and the colon: the words open a
+line of the cell and a colon follows them. A court's "the editor's note
+to § 12" is inside a sentence and has no colon, so it stays out. Only
+"Editor" is read: a "Reporter's Note" is the court's own, in Kansas
+for the judges assigned to a case and in Vermont for the commentary on
+a rule. A bare note has no closing bracket, so it runs to the end of
+its line.
+
 **The other ``EDITORIAL`` text is not read here.** The model's
 ``EDITORIAL`` boxes also hold "See publication Words and Phrases for
 other judicial constructions and definitions", but that line is printed
@@ -68,12 +79,23 @@ from scanning.models import (
 
 logger = logging.getLogger(__name__)
 
-#: An editor's note, from its opening bracket. The apostrophe is any of
-#: the three the engines write, or none, on either side of the ``s``.
-NOTE = re.compile(r"\[\s*editor[’'`]?s[’'`]?\s+note\b", re.IGNORECASE)
+#: The words of an editor's note. The apostrophe is any of the three
+#: the engines write, or none, on either side of the ``s``.
+_WORDS = r"editor[’'`]?s[’'`]?\s+note"
 
-#: How far past the opening bracket the closing one is looked for. A
-#: note is one sentence; a bracket further on is another one's.
+#: An editor's note: from its opening bracket, wherever that is, or
+#: bare at the start of a line with a colon after it (#722), behind an
+#: asterisk or not. ``bare`` holds the words of the second form, so the
+#: note starts there and not at the white space before them.
+NOTE = re.compile(
+    r"\[\s*" + _WORDS + r"\b"
+    r"|^[ \t]*(?P<bare>\*?[ \t]*" + _WORDS + r"s?[ \t]*:)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+#: How far past the opening bracket the closing one is looked for, and
+#: the most a bare note is. A note is one sentence; a bracket further
+#: on is another one's.
 MAX_NOTE_CHARS = 400
 
 #: The label of the boxes this module compares itself with.
@@ -102,19 +124,26 @@ def find_notes(text: str) -> list[tuple[int, int]]:
     """Return where the editor's notes of a cell's text are.
 
     :param text: One cell's text.
-    :returns: ``[(start, end)]``, each from the opening bracket to the
-        closing one included, or to :data:`MAX_NOTE_CHARS` past the
-        opening one (the end of the text at most) when no closing
-        bracket follows; empty when the text holds no note.
+    :returns: ``[(start, end)]``; empty when the text holds no note. A
+        bracketed note runs from the opening bracket to the closing one
+        included, a bare one from its first word (or its asterisk) to
+        the end of its line. Either stops :data:`MAX_NOTE_CHARS` past
+        its start (the end of the text at most) when its end is not
+        found before that.
     :rtype: list[tuple[int, int]]
     """
     spans = []
     position = 0
     while (match := NOTE.search(text, position)) is not None:
-        start = match.start()
+        bare = match.group("bare") is not None
+        start = match.start("bare") if bare else match.start()
         limit = min(len(text), start + MAX_NOTE_CHARS)
-        close = text.find("]", match.end(), limit)
-        end = close + 1 if close >= 0 else limit
+        if bare:
+            close = text.find("\n", match.end(), limit)
+            end = close if close >= 0 else limit
+        else:
+            close = text.find("]", match.end(), limit)
+            end = close + 1 if close >= 0 else limit
         spans.append((start, end))
         position = end
     return spans
