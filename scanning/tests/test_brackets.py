@@ -186,6 +186,25 @@ class TestWriteRows(ScanningTestCase):
         self.assertEqual(row.bbox, CELL)
         self.assertEqual(row.source_fingerprint, self.scan.source_fingerprint)
 
+    def test_a_long_token_is_kept_whole(self):
+        # 36 characters: the card sizes its box by them (#721).
+        token = "[10, 11, 12, 13, 14, 15, 16, 17, 18]"
+        brackets.write_rows(
+            self.scan, document(page(0, token + " The court")), None
+        )
+        row = BracketReading.objects.get(scan=self.scan)
+        self.assertEqual(row.raw, token)
+        self.assertEqual(row.numbers, list(range(10, 19)))
+
+    def test_a_token_past_the_cap_is_cut_to_it(self):
+        token = "[" + ", ".join(str(n) for n in range(1, 60)) + "]"
+        brackets.write_rows(
+            self.scan, document(page(0, token + " The court")), None
+        )
+        row = BracketReading.objects.get(scan=self.scan)
+        self.assertEqual(row.raw, token[: brackets.MAX_RAW_CHARS])
+        self.assertEqual(row.numbers, list(range(1, 60)))
+
     def test_a_second_compute_replaces_the_set(self):
         brackets.write_rows(
             self.scan, document(page(0, "[7] A", "[8] B")), None

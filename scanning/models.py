@@ -2509,7 +2509,7 @@ class BracketReading(AbstractDateTimeModel):
         ),
     )
     raw = models.CharField(
-        max_length=32,
+        max_length=128,
         help_text="The token as dots.mocr wrote it, for the card.",
     )
 

@@ -106,6 +106,12 @@ LINE_TOKEN = re.compile(r"(?m)^[ \t]*" + _TOKEN_BODY + r"[ \t]*")
 #: The label of the boxes this module compares itself with.
 BRACKET_LABEL = "HEADNOTE_BRACKET"
 
+#: The most of a token a reading keeps, the width of
+#: ``BracketReading.raw``. The card sizes its box by the token's
+#: characters (:func:`_guess`), so the token is kept whole: a list of
+#: thirty numbers fits (#721).
+MAX_RAW_CHARS = 128
+
 #: A number above this is not a headnote number. A West opinion with
 #: more than 99 headnotes does not exist in the corpus, and the cap
 #: keeps a printed page number out of the sequence.
@@ -326,7 +332,7 @@ def write_rows(scan: Scan, document: dict | None, run: ApplyRun | None) -> int:
                     img_width=int(reading.width),
                     img_height=int(reading.height),
                     numbers=list(reading.numbers),
-                    raw=reading.raw[:32],
+                    raw=reading.raw[:MAX_RAW_CHARS],
                 )
             )
     with transaction.atomic():
