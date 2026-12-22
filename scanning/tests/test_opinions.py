@@ -715,6 +715,87 @@ class TestTheInputDigest(TestCase):
         self.a.refresh_from_db()
         self.assertEqual(self.a.status, OpinionReviewStatus.PROCESSING)
 
+    def approve_b(self):
+        """Approve the second opinion, as the text review would."""
+        Opinion.objects.filter(pk=self.b.pk).update(
+            status=OpinionReviewStatus.TEXT_REVIEW_DONE
+        )
+
+    def outdated_cards(self, opinion):
+        """Return the ``INPUTS_CHANGED`` cards of one opinion."""
+        return opinion.findings.filter(check_name=OpinionCheck.INPUTS_CHANGED)
+
+    def test_a_box_drawn_after_the_approval_leaves_a_card(self):
+        """The approved opinion keeps its text and its PDF, so the card
+        is what says they are from before the box (#719)."""
+        self.approve_b()
+        make_redaction(self.scan, page_index=4)
+
+        summary = self._create()
+
+        self.assertEqual(summary.outdated, 1)
+        self.assertIn("1 approved before a change", summary.message)
+        card = self.outdated_cards(self.b).get()
+        self.assertIsNone(card.page_in_opinion)
+        self.assertTrue(card.is_stale)
+        self.assertTrue(card.is_undismissable)
+        self.assertFalse(self.outdated_cards(self.a).exists())
+
+    def test_the_card_stands_alone_at_every_creation(self):
+        """The row keeps the digest of its glues, so each creation finds
+        the move again: one card, never two."""
+        self.approve_b()
+        make_redaction(self.scan, page_index=4)
+        self._create()
+
+        summary = self._create()
+
+        self.assertEqual(summary.outdated, 1)
+        self.assertEqual(self.outdated_cards(self.b).count(), 1)
+
+    def test_an_approved_row_nothing_moved_under_has_no_card(self):
+        self.approve_b()
+        make_redaction(self.scan, page_index=0)
+
+        summary = self._create()
+
+        self.assertEqual(summary.outdated, 0)
+        self.assertNotIn("approved before a change", summary.message)
+        self.assertFalse(self.outdated_cards(self.b).exists())
+
+    def test_a_row_that_is_not_approved_is_rebuilt_with_no_card(self):
+        make_redaction(self.scan, page_index=4)
+
+        summary = self._create()
+
+        self.assertEqual((summary.rebuilt, summary.outdated), (1, 0))
+        self.assertFalse(self.outdated_cards(self.b).exists())
+
+    def test_the_card_is_gone_once_the_reopened_row_is_rebuilt(self):
+        self.approve_b()
+        make_redaction(self.scan, page_index=4)
+        self._create()
+        Opinion.objects.filter(pk=self.b.pk).update(
+            status=OpinionReviewStatus.READY_FOR_TEXT_REVIEW
+        )
+
+        summary = self._create()
+
+        self.assertEqual((summary.rebuilt, summary.outdated), (1, 0))
+        self.assertFalse(self.outdated_cards(self.b).exists())
+
+    def test_an_approved_row_from_before_the_digest_has_no_card(self):
+        """A blank digest says nothing about what moved."""
+        Opinion.objects.filter(pk=self.b.pk).update(
+            status=OpinionReviewStatus.TEXT_REVIEW_DONE, input_digest=""
+        )
+        make_redaction(self.scan, page_index=4)
+
+        summary = self._create()
+
+        self.assertEqual(summary.outdated, 0)
+        self.assertFalse(self.outdated_cards(self.b).exists())
+
     def test_an_approved_row_keeps_its_digest_until_a_text_reopen(self):
         """Boxes move under an approved opinion: it keeps its glues and
         the digest they were built from, so the first creation after
