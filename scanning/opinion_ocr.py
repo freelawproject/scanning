@@ -179,8 +179,9 @@ logger = logging.getLogger(__name__)
 #: (#419); 7 takes the bullet of a list item off its text and marks
 #: every item with an ``li`` mark (#428); 8 gives a picture unit the
 #: ``figure`` kind (#463); 9 puts the syllabus zone beside the footnote
-#: and blockquote zones (#518).
-SCHEMA_VERSION = 9
+#: and blockquote zones (#518); 10 names the redaction that covers a
+#: small part of a kept unit, as ``small_cover`` (#720).
+SCHEMA_VERSION = 10
 
 #: The redaction types whose box can delete the bracket token of the
 #: unit it touches (#373). A curator fixes a bracket the model missed
@@ -1624,6 +1625,41 @@ def verdict(
     return exclusion, round(share, 4)
 
 
+def small_cover(box_pt: list[float], rects: list[dict]) -> dict | None:
+    """Return the redaction over a small part of a kept unit (#720).
+
+    A redaction that covers less than :data:`EXCLUDE_SHARE` of a unit
+    does not take it (:func:`verdict`), so the unit goes into the text
+    whole, the words under the box with it. That is a box drawn too
+    small or one that runs a little past its own block, and nothing
+    else says which. The share is :func:`covered_share`'s, so a box
+    that only grazes the edge of the cell (:data:`EDGE_PT`) is nothing
+    here either.
+
+    Only for a unit the verdict kept, with the boxes the verdict
+    measured: a bracket box and the ``manual`` box that is the unit's
+    own bracket token are not among them. Only a black box counts, the
+    rule of ``undetected.cut_lines``: a white one (a margin strip, the
+    whiteout of a running head) hides furniture and no words, and it
+    reaches a little into the cell beside it on many pages.
+
+    :param box_pt: The unit's box in points.
+    :param rects: The redaction boxes of the page the verdict measured.
+    :returns: ``{"redaction_id", "rect_type", "share"}`` of the box
+        that covers most, or None when no box reaches into the unit.
+    :rtype: dict | None
+    """
+    black = [r for r in rects if r.get("fill") == Redaction.Fill.BLACK]
+    share, hit = covered_share(box_pt, black)
+    if hit is None or not 0 < share < EXCLUDE_SHARE:
+        return None
+    return {
+        "redaction_id": hit.get("id"),
+        "rect_type": hit.get("rect_type") or "",
+        "share": round(share, 4),
+    }
+
+
 def head_lines(
     rows: list, size: tuple[float, float]
 ) -> list[tuple[float, float]]:
@@ -1804,6 +1840,7 @@ def build_document(
         "tables": 0,
         "figures": 0,
         "under_picture": 0,
+        "small_cover": 0,
     }
     for offset in range(opinion.page_count):
         page_index = opinion.start_page_index + offset
@@ -1955,6 +1992,15 @@ def build_document(
                 }
                 share = picture_share
                 counts["under_picture"] += 1
+            # A unit the verdict kept with a redaction over a small
+            # part of it (#720): the ensemble's card counts it.
+            small = (
+                small_cover(box_pt, unit_rects)
+                if exclusion is None and box_pt is not None
+                else None
+            )
+            if small is not None:
+                counts["small_cover"] += 1
             counts["units"] += 1
             if exclusion is not None and exclusion["reason"] == UNJUDGED:
                 counts["unjudged"] += 1
@@ -1981,6 +2027,8 @@ def build_document(
                 out["table"] = parsed.table or []
             if removed:
                 out["removed"] = removed
+            if small is not None:
+                out["small_cover"] = small
             entry["units"].append(out)
         # The pictures of the page: one ``figure`` unit per curated box,
         # on every engine's page alike, so the ensemble's picture groups
