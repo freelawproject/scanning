@@ -5343,10 +5343,10 @@ def rebuild_findings(opinion: Opinion, document: dict) -> int:
                 )
             )
         if counts.get("small_cover"):
-            # A redaction too small to take a block leaves the block
-            # in the text whole, the words under the box with it
-            # (#720). A warning: the box may also be a neighbour's
-            # that runs a little past its own block.
+            # A redaction too small to take a block has no effect on
+            # it in the reading of the engine that reports it (#720).
+            # A warning: the box may also be a neighbour's that runs
+            # a little past its own block.
             cards.append(
                 _card(
                     opinion,
@@ -5583,8 +5583,8 @@ def _small_cover_message(count: int) -> str:
     share = round(opinion_ocr.EXCLUDE_SHARE * 100)
     return (
         f"A redaction covers less than {share}% of {count} block(s) on "
-        "this page. Each block is in the text whole, the part under "
-        "the redaction included."
+        "this page, in the reading of at least one engine. A redaction "
+        "this small has no effect on the block."
     )
 
 
