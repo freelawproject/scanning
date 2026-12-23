@@ -29,12 +29,15 @@ the row -- its OCR documents and its redacted PDF -- is due again and
 the old revision is never written over. A row whose digest did not
 move keeps its revision, its glues and its status, so a fix on one page
 of the volume rebuilds the opinions of that page alone. An approved
-row keeps its revision and its glues whatever moved. A row no
-boundary matched keeps its data and gets one of the two
+row keeps its revision and its glues whatever moved, and gets an
+``INPUTS_CHANGED`` card when its digest moved (#719): its text and its
+PDF are the ones from before the change, and nothing else says so. A
+row no boundary matched keeps its data and gets one of the two other
 ``STALE_OPINION_CHECKS`` cards: ``STALE_PAGE_NUMBER`` when a live
 boundary shares its start address under another number, and
-``ORPHANED_OPINION`` otherwise. The pass writes those two checks alone,
-and deletes them from a row that matches again; the page checks and
+``ORPHANED_OPINION`` otherwise. The pass writes those three checks
+alone, and deletes them from a row they no longer hold for; the page
+checks and
 ``PAGE_GAP`` belong to the rebuild of #334. Nothing here is deleted but
 those model rows, and no human row is written.
 
@@ -107,6 +110,9 @@ class Summary:
     rebuilt: int = 0
     stale: int = 0
     orphaned: int = 0
+    #: The approved rows whose inputs moved: they keep their text and
+    #: their PDF, and carry an ``INPUTS_CHANGED`` card (#719).
+    outdated: int = 0
 
     @property
     def message(self) -> str:
@@ -119,6 +125,10 @@ class Summary:
         without = self.stale + self.orphaned
         if without:
             parts.append(f"{without} without a boundary")
+        if self.outdated:
+            parts.append(
+                f"{self.outdated} approved before a change of their boxes"
+            )
         return ", ".join(parts) + "."
 
 
@@ -517,6 +527,64 @@ def _write_stale_cards(
     return stale, orphaned
 
 
+def _moved_after_approval(opinion: Opinion, digest: str) -> bool:
+    """Return whether an approved row was built from other inputs.
+
+    The row is approved, so the creation keeps its revision, and the
+    digest it holds names what its text and its PDF were built from. A
+    blank digest is a row from before the rule, which says nothing
+    about what moved, and a blank new digest is no evidence either.
+
+    :param opinion: A matched row, as read before the pass wrote.
+    :param digest: :func:`input_digest` of the row's boundary now.
+    """
+    return (
+        opinion.status == OpinionReviewStatus.TEXT_REVIEW_DONE
+        and bool(digest)
+        and bool(opinion.input_digest)
+        and opinion.input_digest != digest
+    )
+
+
+def _write_outdated_cards(outdated: list[Opinion]) -> int:
+    """Give every approved row whose inputs moved its card (#719).
+
+    The rows were read before their update, and the update decides by
+    the status the row has then: a text reopen between the two makes
+    the update rebuild the row. So the status is read again here, after
+    the update, which holds the row until the transaction ends. A row
+    that is no longer approved was rebuilt and gets no card.
+
+    :param outdated: The rows of :func:`_moved_after_approval`, already
+        updated in this transaction.
+    :returns: How many cards were written.
+    """
+    outdated = list(
+        Opinion.objects.filter(
+            pk__in=[opinion.pk for opinion in outdated],
+            status=OpinionReviewStatus.TEXT_REVIEW_DONE,
+        )
+    )
+    OpinionFinding.objects.bulk_create(
+        OpinionFinding(
+            opinion=opinion,
+            page_in_opinion=None,
+            check_name=OpinionCheck.INPUTS_CHANGED,
+            severity=Issue.Severity.WARNING,
+            message=(
+                "What this opinion is built from (the redactions, the "
+                "detections, the boundaries or the printed numbers of its "
+                "pages) changed after its approval. The approved text and "
+                "the PDF are the ones from before the change. The first "
+                "creation of the opinions after a text reopen rebuilds "
+                "them."
+            ),
+        )
+        for opinion in outdated
+    )
+    return len(outdated)
+
+
 def create_rows(
     scan: Scan, run, rows: list[OpinionBoundary], printed: dict
 ) -> Summary:
@@ -524,8 +592,9 @@ def create_rows(
 
     The one writer of an ``Opinion`` row. In one transaction: the rows
     of the scan are read by key, every boundary updates or creates its
-    row, the two stale checks are deleted from every row of the scan
-    and written again on the rows no boundary matched.
+    row, the stale checks are deleted from every row of the scan and
+    written again: on the rows no boundary matched, and on the approved
+    rows whose inputs moved (#719).
 
     The match is by key, so a boundary added before another on the
     same printed page takes that page's index 0 and, with it, the row
@@ -553,6 +622,7 @@ def create_rows(
             for o in Opinion.objects.filter(scan=scan)
         }
         matched: set[int] = set()
+        outdated: list[Opinion] = []
         new_rows = []
         for row, first, index, last in plan:
             fields = _fields(scan, run, row, last)
@@ -629,10 +699,12 @@ def create_rows(
             summary.updated += 1
             if opinion.status != OpinionReviewStatus.TEXT_REVIEW_DONE:
                 summary.rebuilt += 1
+            elif _moved_after_approval(opinion, digest):
+                outdated.append(opinion)
         Opinion.objects.bulk_create(new_rows, batch_size=500)
         summary.created = len(new_rows)
 
-        # The two row-fact cards are model rows: written again here,
+        # The row-fact cards are model rows: written again here,
         # fresh, and never dismissed (``STALE_OPINION_CHECKS``).
         OpinionFinding.objects.filter(
             opinion__scan=scan, check_name__in=STALE_OPINION_CHECKS
@@ -646,9 +718,10 @@ def create_rows(
         summary.stale, summary.orphaned = _write_stale_cards(
             unmatched, by_address
         )
+        summary.outdated = _write_outdated_cards(outdated)
     logger.info(
         "scan %s: opinions under %s: %d created, %d updated (%d rebuilt), "
-        "%d stale, %d orphaned",
+        "%d stale, %d orphaned, %d approved before a change",
         scan.pk,
         run.label,
         summary.created,
@@ -656,6 +729,7 @@ def create_rows(
         summary.rebuilt,
         summary.stale,
         summary.orphaned,
+        summary.outdated,
     )
     return summary
 
