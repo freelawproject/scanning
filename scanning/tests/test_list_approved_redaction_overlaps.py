@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.utils import timezone
 
 from scanning import ensemble, review_states
 from scanning.factories import OpinionFactory, ScanFactory
@@ -20,6 +21,7 @@ from scanning.management.commands.list_approved_redaction_overlaps import (
     FULL,
     GROUP,
     PARTIAL,
+    RECOVERED,
     SMALL,
     UNITS,
     overlapped_blocks,
@@ -54,6 +56,7 @@ def rect(x0, y0, x1, y1, **fields):
 def document(*groups, page_index=0):
     """An ensemble document of one page with these groups."""
     return {
+        "apply_run": "a1",
         "pages": [
             {
                 "page_in_opinion": 0,
@@ -61,7 +64,7 @@ def document(*groups, page_index=0):
                 "pdf_page": page_index + 1,
                 "groups": list(groups),
             }
-        ]
+        ],
     }
 
 
@@ -80,14 +83,20 @@ def group(text="The court held.", box=BOX, **fields):
 
 def engine_document(*units):
     """One engine's document of one page: ``(box, exclusion)`` per unit,
-    numbered from 0."""
+    or ``(box, exclusion, the other fields)``, numbered from 0."""
     return {
         "pages": [
             {
                 "page_in_opinion": 0,
                 "units": [
-                    {"id": index, "box_pt": box, "exclusion": exclusion}
-                    for index, (box, exclusion) in enumerate(units)
+                    {
+                        "id": index,
+                        "box_pt": unit[0],
+                        "exclusion": unit[1],
+                        "text": "The court held.",
+                        **(unit[2] if len(unit) > 2 else {}),
+                    }
+                    for index, unit in enumerate(units)
                 ],
             }
         ]
@@ -190,6 +199,87 @@ class TestTheUnits(ScanningTestCase):
         self.assertEqual(len(self.blocks(engines)), 1)
 
 
+class TestTheBracketToken(ScanningTestCase):
+    """A drawn box of the size and the place of a bracket is left out
+    only when the unit lost a bracket token to it, the glue's rule."""
+
+    def setUp(self):
+        self.doc = document(
+            group(source="dots_mocr", engines={"dots_mocr": {"ids": [0]}})
+        )
+        self.drawn = [rect(38, 110, 62, 122, rect_type=Redaction.MANUAL_TYPE)]
+
+    def blocks(self, fields):
+        engines = {"dots_mocr": engine_document((BOX, None, fields))}
+        return list(overlapped_blocks(self.doc, {0: self.drawn}, engines))
+
+    def test_the_box_of_a_token_the_unit_lost_is_not_measured(self):
+        self.assertEqual(self.blocks({"removed": ["[1]"]}), [])
+
+    def test_a_box_over_a_unit_that_lost_no_token_is_measured(self):
+        blocks = self.blocks({})
+
+        self.assertEqual(blocks[0]["rect_type"], "manual")
+        self.assertEqual(blocks[0]["effect"], SMALL)
+
+    def test_the_group_box_measures_every_drawn_box(self):
+        blocks = list(overlapped_blocks(self.doc, {0: self.drawn}))
+
+        self.assertEqual(blocks[0]["measure"], GROUP)
+
+    def test_a_model_bracket_box_is_never_measured(self):
+        model = [rect(36, 108, 60, 120, rect_type="HEADNOTE_BRACKET")]
+
+        self.assertEqual(list(overlapped_blocks(self.doc, {0: model})), [])
+
+
+class TestTheRecoveredUnit(ScanningTestCase):
+    """The ensemble keeps what a box did not hide of a unit it covers
+    in part, so such a unit is measured when its group was uncovered,
+    and listed when its share grew."""
+
+    #: The box at the build: the top 30% of the core of :data:`BOX`.
+    AT_BUILD = rect(30, 100, 300, 136.8)
+
+    def blocks(self, rects, uncovered=1, share=0.3):
+        doc = document(
+            group(
+                source="dots_mocr",
+                engines={"dots_mocr": {"ids": [0], "uncovered": uncovered}},
+            )
+        )
+        engines = {
+            "dots_mocr": engine_document((BOX, TAKEN, {"share": share}))
+        }
+        return list(overlapped_blocks(doc, {0: rects}, engines))
+
+    def test_the_box_of_the_build_is_no_news(self):
+        self.assertEqual(self.blocks([self.AT_BUILD]), [])
+
+    def test_a_share_that_grew_is_listed(self):
+        more = rect(30, 150, 300, 180, id=8)
+
+        blocks = self.blocks([self.AT_BUILD, more])
+
+        self.assertEqual(blocks[0]["measure"], RECOVERED)
+        self.assertGreater(blocks[0]["share"], 0.3)
+
+    def test_a_group_nothing_was_uncovered_in_leaves_the_unit_out(self):
+        more = rect(30, 150, 300, 180, id=8)
+
+        self.assertEqual(self.blocks([self.AT_BUILD, more], uncovered=0), [])
+
+    def test_a_unit_a_box_took_whole_is_left_out(self):
+        whole = rect(30, 100, 300, 210)
+
+        self.assertEqual(self.blocks([whole], share=1.0), [])
+
+    def test_a_white_box_counts_as_the_glue_counted_it(self):
+        white = rect(30, 150, 300, 180, id=8, fill=Redaction.Fill.WHITE)
+
+        self.assertEqual(len(self.blocks([self.AT_BUILD, white])), 1)
+
+
 class TestTheMeasure(ScanningTestCase):
     def blocks(self, rects, doc=None, **options):
         return list(
@@ -241,14 +331,6 @@ class TestTheMeasure(ScanningTestCase):
 
         self.assertEqual(self.blocks(white), [])
         self.assertEqual(self.blocks(white, white=True)[0]["fill"], "white")
-
-    def test_a_bracket_box_is_not_measured(self):
-        # The model's bracket box, and a curator's box of the size and
-        # the place of a bracket.
-        model = rect(36, 108, 60, 120, rect_type="HEADNOTE_BRACKET")
-        drawn = rect(38, 108, 62, 120, rect_type=Redaction.MANUAL_TYPE)
-
-        self.assertEqual(self.blocks([model, drawn]), [])
 
     def test_a_drawn_box_larger_than_a_bracket_is_measured(self):
         drawn = rect(36, 108, 288, 154, rect_type=Redaction.MANUAL_TYPE)
@@ -429,6 +511,21 @@ class TestTheCommand(ScanningTestCase):
 
     def test_a_withdrawn_redaction_is_not_measured(self):
         Redaction.objects.filter(pk=self.redaction.pk).delete()
+        Redaction.objects.create(
+            scan=self.scan,
+            origin=Redaction.Origin.HUMAN,
+            kind=Redaction.Kind.ADD,
+            rect_type=Redaction.MANUAL_TYPE,
+            fill=Redaction.Fill.BLACK,
+            x0=30.0,
+            y0=100.0,
+            x1=300.0,
+            y1=210.0,
+            source_page=1,
+            source_fingerprint=self.scan.source_fingerprint,
+            page_index=0,
+            withdrawn_at=timezone.now(),
+        )
 
         out, _err = self.call(str(self.scan.pk))
 
@@ -447,6 +544,27 @@ class TestTheCommand(ScanningTestCase):
 
         self.assertEqual(self.read.call_count, 0)
         self.assertIn("1 skipped", out)
+
+    def test_a_document_of_another_run_is_skipped(self):
+        """The creation moves an approved row to the new run and keeps
+        its document, whose pages are the old run's."""
+        old = document(group())
+        old["apply_run"] = "a0"
+
+        out, _err = self.call(str(self.scan.pk), doc=old)
+
+        self.assertEqual(self.read.call_count, 1)
+        self.assertIn("0 block(s)", out)
+        self.assertIn("1 skipped", out)
+
+    def test_the_least_share_holds_for_the_group_measure(self):
+        Redaction.objects.filter(pk=self.redaction.pk).update(y1=116.0)
+
+        out, _err = self.call("--all", "--min-share", "0.1")
+        self.assertIn("0 block(s)", out)
+
+        out, _err = self.call("--all")
+        self.assertIn("1 block(s)", out)
 
     def test_a_volume_with_no_corrected_volume_is_skipped(self):
         out, _err = self.call(str(self.scan.pk), run=None)
