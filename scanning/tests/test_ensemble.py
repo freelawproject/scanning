@@ -2938,6 +2938,15 @@ class TestTheFindings(EnsembleTestCase):
         # waits on a person.
         self.assertEqual(cards[0].severity, Issue.Severity.ERROR)
 
+    def test_a_small_redaction_is_its_own_card(self):
+        """The block is in the text whole, so the card is a warning
+        and the approval does not wait on it (#720)."""
+        cards = self.rebuild(small_cover=2)
+
+        self.assertEqual(cards[0].check_name, OpinionCheck.SMALL_REDACTION)
+        self.assertEqual(cards[0].severity, Issue.Severity.WARNING)
+        self.assertIn("less than 10% of 2 block(s)", cards[0].message)
+
     def test_blocks_where_the_detections_drew_nothing_are_a_card(self):
         cards = self.rebuild(undetected=2)
 
@@ -6040,6 +6049,68 @@ class TestTheUndetectedDrop(TestCase):
         self.assertEqual(page["counts"]["undetected_agreed"], 1)
         self.assertTrue(page["dropped"][0]["agreed"])
         self.assertNotIn("held", json.dumps(page))
+
+
+class TestTheSmallCover(TestCase):
+    """A kept block with a redaction over a small part of one engine's
+    reading is counted for the ``SMALL_REDACTION`` card (#720)."""
+
+    def page(self, text="The court held.", small=True, excluded=None):
+        box = (36, 108, 288, 200)
+        dots = engine_page(
+            [
+                unit(
+                    "dots_mocr",
+                    0,
+                    box,
+                    text,
+                    excluded,
+                    0.3 if excluded else 0.04,
+                )
+            ]
+        )
+        if small:
+            dots["units"][0]["small_cover"] = {
+                "redaction_id": 7,
+                "rect_type": "manual",
+                "share": 0.04,
+            }
+        return ensemble.build_page(
+            {
+                "dots_mocr": dots,
+                "mistral_ocr": engine_page(
+                    [unit("mistral_ocr", 0, box, text, excluded)]
+                ),
+            },
+            0,
+        )
+
+    def test_one_engine_is_enough(self):
+        page = self.page()
+
+        self.assertTrue(page["groups"][0]["small_cover"])
+        self.assertEqual(page["counts"]["small_cover"], 1)
+
+    def test_a_block_no_box_reaches_into_is_not_counted(self):
+        page = self.page(small=False)
+
+        self.assertFalse(page["groups"][0]["small_cover"])
+        self.assertEqual(page["counts"]["small_cover"], 0)
+
+    def test_a_speck_is_not_counted(self):
+        page = self.page(text="a.")
+
+        self.assertEqual(page["counts"]["small_cover"], 0)
+
+    def test_a_dropped_block_is_not_counted(self):
+        """The block is out of the text, and the partial card has it."""
+        page = self.page(
+            small=False,
+            excluded={"reason": "redaction", "rect_type": "manual"},
+        )
+
+        self.assertEqual(page["groups"], [])
+        self.assertEqual(page["counts"]["small_cover"], 0)
 
 
 class TestTheBracketDrop(TestCase):

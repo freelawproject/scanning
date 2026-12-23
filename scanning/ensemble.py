@@ -390,6 +390,7 @@ ENSEMBLE_CHECKS = frozenset(
         OpinionCheck.NO_MAJORITY,
         OpinionCheck.SINGLE_ENGINE,
         OpinionCheck.PARTIAL_REDACTION,
+        OpinionCheck.SMALL_REDACTION,
         OpinionCheck.UNDETECTED_TEXT,
         OpinionCheck.PAGE_NOT_READ,
         OpinionCheck.FOOTNOTE_UNSURE,
@@ -1908,6 +1909,14 @@ def _merge(
         # (``removed``, #373). A drop of such a group writes no
         # ``PARTIAL_REDACTION`` card (#419).
         "bracket": any(m.get("bracket") for m in ordered),
+        # Whether a redaction covers a small part of a member the
+        # verdict kept (``opinion_ocr.small_cover``, #720): its words
+        # are in this reading, the ones under the box with them. A
+        # speck is no text, the rule of the partial cover.
+        "small_cover": any(
+            m.get("small_cover") and _letters(m["text"]) >= PARTIAL_MIN_LETTERS
+            for m in kept
+        ),
         "clean": clean,
         # How many things under a box this reading lost (``_uncover``).
         # Never their words: they are the text under a redaction.
@@ -2011,6 +2020,14 @@ def _group(
         # ``FIGURE_TO_CHECK`` card names it (#463).
         "picture_partial": any(
             unit.get("picture_partial") for unit in merged.values()
+        ),
+        # A kept group with a redaction over a small part of one
+        # engine's reading: the ``SMALL_REDACTION`` card counts it
+        # (#720). One engine is enough, because the engines cut the
+        # page into cells of different sizes and the box is small only
+        # against the larger one.
+        "small_cover": any(
+            unit.get("small_cover") for unit in merged.values()
         ),
     }
 
@@ -3562,6 +3579,9 @@ def _units_of(page: dict, engine: str) -> tuple[list[dict], list[dict]]:
             "table": unit.get("table"),
             # The glue deleted a bracket token of this unit (#373).
             "bracket": bool(unit.get("removed")),
+            # A redaction covers a small part of this kept unit (#720).
+            # A document glued before has none.
+            "small_cover": bool(unit.get("small_cover")),
         }
         (placed if box else unplaced).append(entry)
     return placed, unplaced
@@ -3636,6 +3656,9 @@ def _counts() -> dict:
         "low_confidence": 0,
         "partial": 0,
         "partial_bracket": 0,
+        # The kept groups a redaction covers a small part of (#720),
+        # the ``SMALL_REDACTION`` card.
+        "small_cover": 0,
         # The groups dropped where the detections drew nothing
         # (``opinion_ocr.UNDETECTED``), the ``UNDETECTED_TEXT`` card.
         "undetected": 0,
@@ -4467,6 +4490,7 @@ def build_page(
                 "syllabus_start": stamped,
                 "list_by": list_readers(group),
                 "box_pt": group["box_pt"],
+                "small_cover": group.get("small_cover", False),
                 "start": start,
                 "end": end,
                 "agreement": read_back["agreement"],
@@ -4565,6 +4589,9 @@ def build_page(
     )
     entry["counts"]["partial_bracket"] = sum(
         1 for drop in entry["dropped"] if drop["partial"] and drop["bracket"]
+    )
+    entry["counts"]["small_cover"] = sum(
+        1 for group in entry["groups"] if group.get("small_cover")
     )
     entry["counts"]["figure_partial"] = sum(
         1 for drop in entry["dropped"] if drop.get("picture_partial")
@@ -5315,6 +5342,21 @@ def rebuild_findings(opinion: Opinion, document: dict) -> int:
                     standing,
                 )
             )
+        if counts.get("small_cover"):
+            # A redaction too small to take a block leaves the block
+            # in the text whole, the words under the box with it
+            # (#720). A warning: the box may also be a neighbour's
+            # that runs a little past its own block.
+            cards.append(
+                _card(
+                    opinion,
+                    page_number,
+                    OpinionCheck.SMALL_REDACTION,
+                    Issue.Severity.WARNING,
+                    _small_cover_message(counts["small_cover"]),
+                    standing,
+                )
+            )
         if counts.get("undetected"):
             # The glue left text out on the detections' word, and the
             # approval waits until a person has looked at the page and
@@ -5527,6 +5569,22 @@ def _partial_message(page: dict) -> str:
     return (
         f"{said[0].upper()}{said[1:]} covers part of {count} block(s) on "
         "this page. The whole block is out of the text."
+    )
+
+
+def _small_cover_message(count: int) -> str:
+    """Return the line of one ``SMALL_REDACTION`` card (#720).
+
+    :param count: The kept blocks of the page a redaction covers a
+        small part of.
+    :returns: The message.
+    :rtype: str
+    """
+    share = round(opinion_ocr.EXCLUDE_SHARE * 100)
+    return (
+        f"A redaction covers less than {share}% of {count} block(s) on "
+        "this page. Each block is in the text whole, the part under "
+        "the redaction included."
     )
 
 
