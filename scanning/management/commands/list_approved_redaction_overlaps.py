@@ -18,26 +18,46 @@ The group box only finds the candidates. An opinion with a
 candidate has its engine documents read too, and the block is measured
 at the units its text was read from: the units of the reading engine
 (``source``, or ``base`` under a person's edit) that the verdict kept.
-``measure`` says which was used: ``units``, or ``group`` when the
-engine documents did not load and the group box is all there is.
+
+**A unit the verdict took can still hold text of the block.** The
+ensemble keeps what a box did not hide of a unit it covers in part
+(``ensemble._merge``, ``_uncover``), and the engine document goes on
+saying the unit is excluded. Where the group says the reading engine
+was uncovered, such a unit is measured too, against every box of the
+page, and listed only when its share is now above the share the glue
+stored for it: the box that covered part of it at the build is no
+news, a share that grew is.
+
+``measure`` says what a line was measured at: ``units``; ``recovered``
+for a unit of the second kind; or ``group`` when the engine documents
+did not load and the group box is all there is.
 
 The measure is the one the OCR glue uses (``opinion_ocr.covered_share``),
-so the share of a line here is the share the verdict would see at the
-next build, and ``effect`` says what that verdict would be: ``small``
-under ``EXCLUDE_SHARE`` (the block stays whole), ``partial`` up to
-``FULL_SHARE`` and ``full`` from there on (the block leaves the text).
+and the line of a block is that of its most covered unit. ``effect``
+says what the verdict of the next build would do with that unit:
+``small`` under ``EXCLUDE_SHARE`` (it stays whole), ``partial`` up to
+``FULL_SHARE`` and ``full`` from there on (it leaves the text). A block
+of several units can lose one and keep the others.
 
 Left out, because the glue does not measure them either:
 
-- a bracket box (``opinion_ocr.is_bracket_box``): it deletes a token
-  and never takes a block;
+- a ``HEADNOTE_BRACKET`` box: it deletes a token and never takes a
+  block;
+- a ``manual`` box that is the bracket token a unit lost
+  (``opinion_ocr.token_boxes``, over the unit's ``removed``), by the
+  glue's own rule. The rule reads the unit's text as it is now, without
+  the token, so its width limit is a little wider than the glue's. The
+  group box knows no token, so a ``group`` line measures every
+  ``manual`` box;
 - a white box, unless ``--white`` is passed: a margin strip or the
   whiteout of a running head reaches a little into the block beside it
   on many pages.
 
 A block with no text (a picture) is no block of the text. An opinion
-whose rows sit in another run's page space than the corrected volume
-is skipped, because its boxes and the redactions do not share a page.
+is skipped when its rows sit in another run's page space than the
+corrected volume, or when its document was built in another run's
+(the creation moves an approved row to the new run and keeps its
+document): its boxes and the redactions do not share a page.
 
 A line names the block by its page and its number and holds none of
 its text. ``--text`` adds the start of the block as a last column, to
@@ -70,7 +90,13 @@ from collections.abc import Iterator
 from django.core.management.base import BaseCommand, CommandError
 from django.db.models import QuerySet
 
-from scanning import ensemble, opinion_ocr, redactions, review_states
+from scanning import (
+    brackets,
+    ensemble,
+    opinion_ocr,
+    redactions,
+    review_states,
+)
 from scanning.models import (
     ApplyRun,
     Opinion,
@@ -91,10 +117,17 @@ SMALL = "small"
 PARTIAL = "partial"
 FULL = "full"
 
-#: What a block was measured at: the units its text was read from, or
-#: the box of the group when the engine documents are not at hand.
+#: What a block was measured at: a unit its text was read from, a unit
+#: the verdict took whose uncovered text the ensemble kept, or the box
+#: of the group when the engine documents are not at hand.
 UNITS = "units"
+RECOVERED = "recovered"
 GROUP = "group"
+
+#: How far above the share the glue stored the share of a recovered
+#: unit must be to be listed. Both are the same measure over the same
+#: box, and the stored one is rounded.
+RECOVERED_SLACK = 0.01
 
 #: The columns of a line, in order. ``--text`` adds :data:`TEXT` last.
 COLUMNS = (
@@ -115,9 +148,9 @@ TEXT = "text"
 
 
 def effect_of(share: float) -> str:
-    """Return what a redaction of this share does to a block at a build.
+    """Return what a redaction of this share does to a unit at a build.
 
-    :param share: The covered share of the block, above zero.
+    :param share: The covered share of the unit, above zero.
     :returns: :data:`SMALL`, :data:`PARTIAL` or :data:`FULL`.
     :rtype: str
     """
@@ -129,42 +162,64 @@ def effect_of(share: float) -> str:
 
 
 def measured_rects(
-    rects: list[dict], box: list[float], white: bool
+    rects: list[dict], white: bool, unit: dict | None = None
 ) -> list[dict]:
-    """Return the redactions of a page that are measured against a block.
+    """Return the redactions of a page that are measured against a box.
+
+    The rule of ``opinion_ocr.build_document``: a ``HEADNOTE_BRACKET``
+    box is never measured, and neither is the ``manual`` box that is
+    the bracket token ``unit`` lost. With no unit there is no token to
+    name, and every ``manual`` box is measured.
 
     :param rects: The redactions of the page, in points
         (``redactions.visible_by_page``).
-    :param box: The block's ``[x0, y0, x1, y1]`` in points.
     :param white: Whether a white box counts.
-    :returns: The rects, the bracket boxes of the block and, unless
-        ``white``, the white boxes left out.
+    :param unit: The unit of an engine document the rects are measured
+        against, or None for the box of a group.
+    :returns: The rects to measure.
     :rtype: list[dict]
     """
+    tokens: list[dict] = []
+    if unit is not None and unit.get("removed"):
+        tokens = opinion_ocr.token_boxes(
+            [
+                rect
+                for rect in rects
+                if rect.get("rect_type") in opinion_ocr.TOKEN_RECT_TYPES
+            ],
+            unit["box_pt"],
+            unit.get("text") or "",
+            unit["removed"],
+        )
     return [
         rect
         for rect in rects
-        if not opinion_ocr.is_bracket_box(rect, box)
+        if rect.get("rect_type") != brackets.BRACKET_LABEL
+        and not any(rect is token for token in tokens)
         and (white or rect.get("fill") == Redaction.Fill.BLACK)
     ]
 
 
-def text_boxes(
+def text_units(
     group: dict, page_in_opinion: int, engine_documents: dict[str, dict]
-) -> list[list[float]]:
-    """Return the boxes of the units the text of a group was read from.
+) -> list[tuple[dict, bool]]:
+    """Return the units the text of a group was read from.
 
-    The units of the reading engine that the verdict kept. The reading
-    engine is the group's ``source``, or its ``base`` when a person
-    wrote the text; when neither names an engine document at hand, the
-    kept units of every engine of the group.
+    The units of the reading engine that the verdict kept, and, when
+    the group says that engine's reading was uncovered, the units a
+    redaction covers in part: the ensemble kept what the box did not
+    hide of one of them (``ensemble._merge``), and the document does
+    not say which. The reading engine is the group's ``source``, or its
+    ``base`` when a person wrote the text; when neither names an engine
+    document at hand, every engine of the group.
 
     :param group: One group of a page of the ensemble document.
     :param page_in_opinion: The 0-based page of the opinion.
     :param engine_documents: ``{engine: the opinion document}``
         (``ensemble.load_documents``).
-    :returns: The boxes, in points.
-    :rtype: list[list[float]]
+    :returns: ``(the unit, whether it is a recovered one)`` per unit
+        with a box.
+    :rtype: list[tuple[dict, bool]]
     """
     members = group.get("engines") or {}
     names = [
@@ -172,19 +227,73 @@ def text_boxes(
         for name in (group.get("source"), group.get("base"))
         if name in members and name in engine_documents
     ][:1] or [name for name in members if name in engine_documents]
-    boxes = []
+    units = []
     for name in names:
         ids = set(members[name].get("ids") or [])
+        uncovered = bool(members[name].get("uncovered"))
         for page in engine_documents[name].get("pages") or []:
             if page.get("page_in_opinion") != page_in_opinion:
                 continue
             for unit in page.get("units") or []:
-                if unit.get("id") not in ids or unit.get("exclusion"):
+                if unit.get("id") not in ids:
                     continue
-                box = opinion_ocr.as_box(unit.get("box_pt"))
-                if box is not None:
-                    boxes.append(box)
-    return boxes
+                if opinion_ocr.as_box(unit.get("box_pt")) is None:
+                    continue
+                exclusion = unit.get("exclusion")
+                if not exclusion:
+                    units.append((unit, False))
+                elif (
+                    uncovered
+                    and exclusion.get("reason") == "redaction"
+                    and (unit.get("share") or 0.0) < opinion_ocr.FULL_SHARE
+                ):
+                    units.append((unit, True))
+    return units
+
+
+def most_covered(
+    group: dict,
+    page_in_opinion: int,
+    rects: list[dict],
+    engine_documents: dict[str, dict] | None,
+    white: bool,
+) -> tuple[float, dict | None, str]:
+    """Return the largest share a redaction covers of the text of a group.
+
+    :param group: One group of a page of the ensemble document.
+    :param page_in_opinion: The 0-based page of the opinion.
+    :param rects: The redactions of the page, in points.
+    :param engine_documents: ``{engine: the opinion document}``, or
+        None to measure the box of the group.
+    :param white: Whether a white box counts.
+    :returns: ``(the share, the rect that covers most, what was
+        measured)``, or ``(0.0, None, "")`` when no redaction reaches
+        the text.
+    :rtype: tuple[float, dict | None, str]
+    """
+    if engine_documents is None:
+        box = opinion_ocr.as_box(group.get("box_pt"))
+        if box is None:
+            return 0.0, None, ""
+        share, hit = opinion_ocr.covered_share(
+            box, measured_rects(rects, white)
+        )
+        return share, hit, GROUP if hit is not None else ""
+    best: tuple[float, dict | None, str] = (0.0, None, "")
+    for unit, recovered in text_units(
+        group, page_in_opinion, engine_documents
+    ):
+        # A recovered unit is measured as the glue measured it, white
+        # boxes included, so its share compares with the stored one.
+        share, hit = opinion_ocr.covered_share(
+            unit["box_pt"], measured_rects(rects, white or recovered, unit)
+        )
+        floor = (
+            (unit.get("share") or 0.0) + RECOVERED_SLACK if recovered else 0.0
+        )
+        if hit is not None and share > floor and share > best[0]:
+            best = (share, hit, RECOVERED if recovered else UNITS)
+    return best
 
 
 def overlapped_blocks(
@@ -205,7 +314,7 @@ def overlapped_blocks(
         redactions the pages hold now.
     :param engine_documents: ``{engine: the opinion document}``
         (``ensemble.load_documents``), to measure a block at the units
-        its text was read from (:func:`text_boxes`). None measures the
+        its text was read from (:func:`text_units`). None measures the
         box of the group, which also holds the units a redaction took:
         enough to say that no redaction reaches a block, not that one
         does.
@@ -226,20 +335,13 @@ def overlapped_blocks(
             text = group.get("text") or ""
             if not text.strip():
                 continue
-            if engine_documents is None:
-                box = opinion_ocr.as_box(group.get("box_pt"))
-                boxes = [box] if box is not None else []
-            else:
-                boxes = text_boxes(
-                    group, page.get("page_in_opinion"), engine_documents
-                )
-            share, hit = 0.0, None
-            for box in boxes:
-                found, rect = opinion_ocr.covered_share(
-                    box, measured_rects(rects, box, white)
-                )
-                if rect is not None and found > share:
-                    share, hit = found, rect
+            share, hit, measure = most_covered(
+                group,
+                page.get("page_in_opinion"),
+                rects,
+                engine_documents,
+                white,
+            )
             if hit is None or share < min_share:
                 continue
             block = {
@@ -248,7 +350,7 @@ def overlapped_blocks(
                 "block": group.get("id"),
                 "share": round(share, 4),
                 "effect": effect_of(share),
-                "measure": GROUP if engine_documents is None else UNITS,
+                "measure": measure,
                 "redaction": hit.get("id"),
                 "rect_type": hit.get("rect_type") or "",
                 "fill": hit.get("fill") or "",
@@ -403,6 +505,12 @@ class Command(BaseCommand):
                     f"{opinion} of scan {opinion.scan_id}: {exc}"
                 )
                 continue
+            if (document.get("apply_run") or "") != run.label:
+                # The creation moved the row to this run and kept the
+                # document of the run before it: its pages are that
+                # run's, and the redactions are this one's.
+                skipped += 1
+                continue
             read += 1
             for block in self.blocks_of(
                 opinion, document, rects_by_page, options
@@ -436,10 +544,12 @@ class Command(BaseCommand):
         """Return the overlapped blocks of one opinion.
 
         The group boxes say whether any redaction reaches the opinion at
-        all, at the cost of the one document already read. Only then are
-        the engine documents read, and the blocks measured at the units
-        of their text. When they do not load, the blocks of the group
-        boxes are returned as they are, and the fault is reported.
+        all, at the cost of the one document already read: a white box
+        counts there whatever ``--white`` says, because a recovered
+        unit is measured against it. Only then are the engine documents
+        read, and the blocks measured at the units of their text. When
+        they do not load, the blocks of the group boxes are returned,
+        and the fault is reported.
 
         :param opinion: The row.
         :param document: Its ensemble document.
@@ -450,12 +560,7 @@ class Command(BaseCommand):
         """
         white, least = options["white"], options["min_share"]
         with_text = options["text"]
-        candidates = list(
-            overlapped_blocks(
-                document, rects_by_page, white=white, with_text=with_text
-            )
-        )
-        if not candidates:
+        if not any(overlapped_blocks(document, rects_by_page, white=True)):
             return []
         try:
             engine_documents = ensemble.load_documents(opinion)
@@ -464,7 +569,11 @@ class Command(BaseCommand):
                 f"{opinion} of scan {opinion.scan_id}: measured at the "
                 f"group boxes, the engine documents did not load: {exc}"
             )
-            return [block for block in candidates if block["share"] >= least]
+            return list(
+                overlapped_blocks(
+                    document, rects_by_page, None, least, white, with_text
+                )
+            )
         return list(
             overlapped_blocks(
                 document,
