@@ -784,6 +784,27 @@ class TestTheInputDigest(TestCase):
         self.assertEqual((summary.rebuilt, summary.outdated), (1, 0))
         self.assertFalse(self.outdated_cards(self.b).exists())
 
+    def test_a_row_reopened_during_the_creation_has_no_card(self):
+        """The row is read approved and reopened before its update, so
+        the update rebuilds it: a card would block the rebuilt text."""
+        self.approve_b()
+        make_redaction(self.scan, page_index=4)
+        real_digest = opinions.input_digest
+
+        def reopen_then_digest(*args, **kwargs):
+            Opinion.objects.filter(pk=self.b.pk).update(
+                status=OpinionReviewStatus.READY_FOR_TEXT_REVIEW
+            )
+            return real_digest(*args, **kwargs)
+
+        with patch.object(
+            opinions, "input_digest", side_effect=reopen_then_digest
+        ):
+            summary = self._create()
+
+        self.assertEqual(summary.outdated, 0)
+        self.assertFalse(self.outdated_cards(self.b).exists())
+
     def test_an_approved_row_from_before_the_digest_has_no_card(self):
         """A blank digest says nothing about what moved."""
         Opinion.objects.filter(pk=self.b.pk).update(

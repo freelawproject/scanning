@@ -549,9 +549,22 @@ def _moved_after_approval(opinion: Opinion, digest: str) -> bool:
 def _write_outdated_cards(outdated: list[Opinion]) -> int:
     """Give every approved row whose inputs moved its card (#719).
 
-    :param outdated: The rows of :func:`_moved_after_approval`.
+    The rows were read before their update, and the update decides by
+    the status the row has then: a text reopen between the two makes
+    the update rebuild the row. So the status is read again here, after
+    the update, which holds the row until the transaction ends. A row
+    that is no longer approved was rebuilt and gets no card.
+
+    :param outdated: The rows of :func:`_moved_after_approval`, already
+        updated in this transaction.
     :returns: How many cards were written.
     """
+    outdated = list(
+        Opinion.objects.filter(
+            pk__in=[opinion.pk for opinion in outdated],
+            status=OpinionReviewStatus.TEXT_REVIEW_DONE,
+        )
+    )
     OpinionFinding.objects.bulk_create(
         OpinionFinding(
             opinion=opinion,
