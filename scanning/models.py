@@ -2880,6 +2880,12 @@ class OpinionCheck(models.TextChoices):
         "foreign_footnotes",
         "Footnotes of the opinion before are left out",
     )
+    # A headnote bracket box touches a kept block and no bracket token
+    # was deleted under it (``opinion_ocr.mark_unread_brackets``, #721).
+    BRACKET_BOX_UNREAD = (
+        "bracket_box_unread",
+        "A bracket box deleted no bracket",
+    )
 
 
 #: The checks a curator may dismiss. The two stale checks are facts
