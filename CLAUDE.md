@@ -70,6 +70,9 @@ docker exec scanning-daemon python manage.py rewrite_approved_text --all --dry-r
 # Write the approved texts of the opinions with footnotes alone, after a change of the footnote rule (#649)
 docker exec scanning-daemon python manage.py rewrite_approved_text --all --with-footnotes --dry-run
 
+# List the blocks of the approved texts that a redaction of their page overlaps now; it writes nothing (#723)
+docker exec scanning-daemon python manage.py list_approved_redaction_overlaps 2845
+
 # Write the text of named opinions again, by the pk of their review page (#465)
 docker exec scanning-daemon python manage.py rerun_opinion_ensemble --opinion 1234 1235 --dry-run
 
