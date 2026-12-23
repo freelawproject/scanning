@@ -84,8 +84,14 @@ logger = logging.getLogger(__name__)
 #: turned 18 candidates into 93 on scan 2845. A bracket is always the
 #: first characters of its cell: all 61 on scan 1828, 913 of 988
 #: tokens on scan 2845.
-_TOKEN_BODY = r"\[\s*(\d{1,3})\s*(?:([,\-–—])\s*(\d{1,3})\s*)?\]"
+#: The one group is what the brackets hold, a number and any run of
+#: ``, n`` and ``-n`` after it: a paragraph that answers three headnotes
+#: or more opens with ``[10, 11, 12]`` (#721). :func:`expand` reads it.
+_TOKEN_BODY = r"\[\s*(\d{1,3}(?:\s*[,\-–—]\s*\d{1,3})*)\s*\]"
 TOKEN = re.compile("^" + _TOKEN_BODY)
+
+#: The numbers and the separators of what a token holds, in order.
+_TOKEN_PART = re.compile(r"\d{1,3}|[,\-–—]")
 
 #: A headnote bracket at the start of **any line** of a text, with the
 #: white space around it, for the OCR text of an opinion (#373). The
@@ -99,6 +105,12 @@ LINE_TOKEN = re.compile(r"(?m)^[ \t]*" + _TOKEN_BODY + r"[ \t]*")
 
 #: The label of the boxes this module compares itself with.
 BRACKET_LABEL = "HEADNOTE_BRACKET"
+
+#: The most of a token a reading keeps, the width of
+#: ``BracketReading.raw``. The card sizes its box by the token's
+#: characters (:func:`_guess`), so the token is kept whole: a list of
+#: thirty numbers fits (#721).
+MAX_RAW_CHARS = 128
 
 #: A number above this is not a headnote number. A West opinion with
 #: more than 99 headnotes does not exist in the corpus, and the cap
@@ -134,26 +146,41 @@ class Reading:
 def expand(match: re.Match) -> tuple[int, ...]:
     """Return the headnote numbers one token names.
 
-    ``[7]`` is one number, ``[1, 2]`` is two, and ``[16-19]`` is the
-    four it spans: a curator reads a range as every number in it, and
-    so does the sequence.
+    ``[7]`` is one number, ``[1, 2]`` is two, ``[10, 11, 12]`` is three,
+    and ``[16-19]`` is the four it spans: a curator reads a range as
+    every number in it, and so does the sequence. A list may hold a
+    range, ``[1-3, 7]``.
+
+    The token is refused whole, never read in part: when one of its
+    numbers is no headnote number, when a number is below the one
+    before it, or when a range starts at the end of another
+    (``[1-3-5]``). So ``[120]`` and ``[9-2]`` stay what they were, a
+    printed page number and no headnote.
 
     :param match: A :data:`TOKEN` or :data:`LINE_TOKEN` match.
     :returns: The numbers, in order; empty when they are not headnote
         numbers.
     """
-    first = int(match.group(1))
-    separator = match.group(2)
-    second = int(match.group(3)) if match.group(3) else None
+    parts = _TOKEN_PART.findall(match.group(1))
+    first = int(parts[0])
     if not 1 <= first <= MAX_NUMBER:
         return ()
-    if second is None:
-        return (first,)
-    if not 1 <= second <= MAX_NUMBER or second < first:
-        return ()
-    if separator == ",":
-        return (first, second)
-    return tuple(range(first, second + 1))
+    numbers = [first]
+    spanned = False
+    for separator, text in zip(parts[1::2], parts[2::2], strict=True):
+        number = int(text)
+        last = numbers[-1]
+        if not 1 <= number <= MAX_NUMBER or number < last:
+            return ()
+        if separator == ",":
+            numbers.append(number)
+            spanned = False
+            continue
+        if spanned:
+            return ()
+        numbers.extend(range(last + 1, number + 1))
+        spanned = True
+    return tuple(numbers)
 
 
 def strip_line_tokens(text: str) -> tuple[str, list[str]]:
@@ -305,7 +332,7 @@ def write_rows(scan: Scan, document: dict | None, run: ApplyRun | None) -> int:
                     img_width=int(reading.width),
                     img_height=int(reading.height),
                     numbers=list(reading.numbers),
-                    raw=reading.raw[:32],
+                    raw=reading.raw[:MAX_RAW_CHARS],
                 )
             )
     with transaction.atomic():

@@ -179,8 +179,9 @@ logger = logging.getLogger(__name__)
 #: (#419); 7 takes the bullet of a list item off its text and marks
 #: every item with an ``li`` mark (#428); 8 gives a picture unit the
 #: ``figure`` kind (#463); 9 puts the syllabus zone beside the footnote
-#: and blockquote zones (#518).
-SCHEMA_VERSION = 9
+#: and blockquote zones (#518); 10 marks the kept unit under a bracket
+#: box that deleted no token, as ``bracket_unread`` (#721).
+SCHEMA_VERSION = 10
 
 #: The redaction types whose box can delete the bracket token of the
 #: unit it touches (#373). A curator fixes a bracket the model missed
@@ -1535,6 +1536,55 @@ def touches(box: list[float], rects: list[dict]) -> bool:
     return any(is_bracket_box(rect, box) for rect in rects)
 
 
+def mark_unread_brackets(units: list[dict], rects: list[dict]) -> int:
+    """Mark the kept units under a bracket box that deleted no token (#721).
+
+    A ``HEADNOTE_BRACKET`` box is never measured: all it does to the
+    text is delete the bracket token of the unit it touches
+    (:data:`TOKEN_RECT_TYPES`). When no unit it touches lost a token,
+    the box did nothing to the text of the page, and the PDF is black
+    there. Either the bracket is in the text still, in a form
+    ``brackets.LINE_TOKEN`` does not read, or the box is over something
+    that is no bracket.
+
+    **The box is judged, not the unit.** A box that reaches into the
+    unit above its own is answered by the token its own unit lost, so
+    that neighbour is not marked. A box whose units the verdict all
+    took marks nothing: none of them is in the text.
+
+    A ``manual`` box is left out. It deletes a token too, but a curator
+    draws that type over anything, and one that deletes none is
+    measured as a redaction by :func:`verdict`.
+
+    :param units: The units of one engine's page as the document holds
+        them, each with ``box_pt``, ``exclusion`` and, when a token was
+        deleted, ``removed``. A marked unit gains ``bracket_unread``,
+        ``{"redaction_id"}`` of the first such box.
+    :param rects: The page's rects of :data:`TOKEN_RECT_TYPES`.
+    :returns: How many boxes deleted no token of a unit they touch
+        while one of those units is kept.
+    :rtype: int
+    """
+    count = 0
+    for rect in rects:
+        if rect.get("rect_type") != brackets.BRACKET_LABEL:
+            continue
+        touched = [
+            unit
+            for unit in units
+            if unit.get("box_pt") and is_bracket_box(rect, unit["box_pt"])
+        ]
+        if any(unit.get("removed") for unit in touched):
+            continue
+        kept = [unit for unit in touched if unit.get("exclusion") is None]
+        if not kept:
+            continue
+        count += 1
+        for unit in kept:
+            unit.setdefault("bracket_unread", {"redaction_id": rect.get("id")})
+    return count
+
+
 def verdict(
     box_pt: list[float] | None,
     rects: list[dict],
@@ -1804,6 +1854,7 @@ def build_document(
         "tables": 0,
         "figures": 0,
         "under_picture": 0,
+        "bracket_unread": 0,
     }
     for offset in range(opinion.page_count):
         page_index = opinion.start_page_index + offset
@@ -1982,6 +2033,10 @@ def build_document(
             if removed:
                 out["removed"] = removed
             entry["units"].append(out)
+        # Before the pictures, which are no text a bracket opens.
+        counts["bracket_unread"] += mark_unread_brackets(
+            entry["units"], token_rects
+        )
         # The pictures of the page: one ``figure`` unit per curated box,
         # on every engine's page alike, so the ensemble's picture groups
         # are the boxes a person kept and nothing else.

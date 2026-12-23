@@ -97,6 +97,24 @@ class TestTheToken(ScanningTestCase):
     def test_a_pair(self):
         self.assertEqual(self.numbers("[1, 2] Double jeopardy"), (1, 2))
 
+    def test_a_list_of_three_or_more(self):
+        self.assertEqual(self.numbers("[10, 11, 12] The court"), (10, 11, 12))
+        self.assertEqual(self.numbers("[1,2,3,4] The court"), (1, 2, 3, 4))
+
+    def test_a_list_may_hold_a_range(self):
+        self.assertEqual(self.numbers("[1-3, 7] The court"), (1, 2, 3, 7))
+        self.assertEqual(self.numbers("[2, 4–6] The court"), (2, 4, 5, 6))
+
+    def test_a_list_is_refused_whole(self):
+        for text in (
+            "[1, 2, 120] A page number in the list",
+            "[3, 2, 4] A number below the one before",
+            "[1-3-5] A range off the end of a range",
+            "[0, 1, 2] Zero",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(self.numbers(text))
+
     def test_a_range_spans_every_number(self):
         self.assertEqual(self.numbers("[16-19] And when"), (16, 17, 18, 19))
 
@@ -167,6 +185,25 @@ class TestWriteRows(ScanningTestCase):
         self.assertEqual(row.numbers, [7])
         self.assertEqual(row.bbox, CELL)
         self.assertEqual(row.source_fingerprint, self.scan.source_fingerprint)
+
+    def test_a_long_token_is_kept_whole(self):
+        # 36 characters: the card sizes its box by them (#721).
+        token = "[10, 11, 12, 13, 14, 15, 16, 17, 18]"
+        brackets.write_rows(
+            self.scan, document(page(0, token + " The court")), None
+        )
+        row = BracketReading.objects.get(scan=self.scan)
+        self.assertEqual(row.raw, token)
+        self.assertEqual(row.numbers, list(range(10, 19)))
+
+    def test_a_token_past_the_cap_is_cut_to_it(self):
+        token = "[" + ", ".join(str(n) for n in range(1, 60)) + "]"
+        brackets.write_rows(
+            self.scan, document(page(0, token + " The court")), None
+        )
+        row = BracketReading.objects.get(scan=self.scan)
+        self.assertEqual(row.raw, token[: brackets.MAX_RAW_CHARS])
+        self.assertEqual(row.numbers, list(range(1, 60)))
 
     def test_a_second_compute_replaces_the_set(self):
         brackets.write_rows(
@@ -423,6 +460,22 @@ class TestTheCard(ScanningTestCase):
         self.assertEqual(g1, [232.0, 1000.0, 283.0, 1030.0])
         self.assertEqual(g2, [232.0, 1000.0, 334.0, 1030.0])
 
+    def test_the_guess_of_a_long_token_is_its_whole_width(self):
+        token = "[10, 11, 12, 13, 14, 15, 16, 17, 18]"
+        reading = BracketReading(
+            x0=200.0,
+            y0=1000.0,
+            x1=800.0,
+            y1=1400.0,
+            numbers=list(range(10, 19)),
+            raw=token,
+        )
+        # 12.75 px a character for 36 characters.
+        self.assertEqual(
+            brackets._guess(reading, brackets.DEFAULT_SHAPE),
+            [232.0, 1000.0, 691.0, 1030.0],
+        )
+
     def test_the_shape_scales_with_the_readings_render(self):
         # A reading rendered at half the reference width gets a bracket
         # half the size, in its own pixels.
@@ -564,6 +617,13 @@ class TestTheLineTokens(ScanningTestCase):
     def test_a_pair_and_a_range_go_too(self):
         self.assertEqual(self.strip("[1, 2] Double")[0], "Double")
         self.assertEqual(self.strip("[3–5] Equitable")[0], "Equitable")
+
+    def test_a_list_of_three_or_more_goes_too(self):
+        self.assertEqual(
+            self.strip("[10, 11, 12] The court held."),
+            ("The court held.", ["[10, 11, 12]"]),
+        )
+        self.assertEqual(self.strip("[1-3, 7] Equitable")[0], "Equitable")
 
     def test_every_line_of_a_joined_block_loses_its_bracket(self):
         self.assertEqual(

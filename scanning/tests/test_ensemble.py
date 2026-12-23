@@ -2938,6 +2938,15 @@ class TestTheFindings(EnsembleTestCase):
         # waits on a person.
         self.assertEqual(cards[0].severity, Issue.Severity.ERROR)
 
+    def test_a_bracket_box_that_deleted_nothing_is_its_own_card(self):
+        """The text may be right and the box wrong, so the card is a
+        warning and the approval does not wait on it (#721)."""
+        cards = self.rebuild(bracket_unread=2)
+
+        self.assertEqual(cards[0].check_name, OpinionCheck.BRACKET_BOX_UNREAD)
+        self.assertEqual(cards[0].severity, Issue.Severity.WARNING)
+        self.assertIn("touches 2 block(s)", cards[0].message)
+
     def test_blocks_where_the_detections_drew_nothing_are_a_card(self):
         cards = self.rebuild(undetected=2)
 
@@ -6040,6 +6049,57 @@ class TestTheUndetectedDrop(TestCase):
         self.assertEqual(page["counts"]["undetected_agreed"], 1)
         self.assertTrue(page["dropped"][0]["agreed"])
         self.assertNotIn("held", json.dumps(page))
+
+
+class TestTheUnreadBracket(TestCase):
+    """A kept block under a bracket box that deleted no token in one
+    engine's reading is counted for the ``BRACKET_BOX_UNREAD`` card
+    (#721)."""
+
+    def page(self, unread=True, excluded=None):
+        box = (36, 108, 288, 200)
+        dots = engine_page(
+            [unit("dots_mocr", 0, box, "(a) The court held.", excluded)]
+        )
+        if unread:
+            dots["units"][0]["bracket_unread"] = {"redaction_id": 7}
+        return ensemble.build_page(
+            {
+                "dots_mocr": dots,
+                "mistral_ocr": engine_page(
+                    [
+                        unit(
+                            "mistral_ocr",
+                            0,
+                            box,
+                            "(a) The court held.",
+                            excluded,
+                        )
+                    ]
+                ),
+            },
+            0,
+        )
+
+    def test_one_engine_is_enough(self):
+        page = self.page()
+
+        self.assertTrue(page["groups"][0]["bracket_unread"])
+        self.assertEqual(page["counts"]["bracket_unread"], 1)
+
+    def test_a_block_no_such_box_touches_is_not_counted(self):
+        page = self.page(unread=False)
+
+        self.assertFalse(page["groups"][0]["bracket_unread"])
+        self.assertEqual(page["counts"]["bracket_unread"], 0)
+
+    def test_a_block_a_box_takes_is_not_counted(self):
+        page = self.page(
+            excluded={"reason": "redaction", "rect_type": "manual"}
+        )
+
+        self.assertEqual(page["groups"], [])
+        self.assertEqual(page["counts"]["bracket_unread"], 0)
 
 
 class TestTheBracketDrop(TestCase):
