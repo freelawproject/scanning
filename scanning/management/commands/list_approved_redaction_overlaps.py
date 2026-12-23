@@ -39,6 +39,10 @@ A block with no text (a picture) is no block of the text. An opinion
 whose rows sit in another run's page space than the corrected volume
 is skipped, because its boxes and the redactions do not share a page.
 
+A line names the block by its page and its number and holds none of
+its text. ``--text`` adds the start of the block as a last column, to
+find it on the page.
+
 It reads the rows and one JSON object per opinion, the engine
 documents of an opinion with a candidate besides, and writes nothing
 but the ``--csv`` file.
@@ -48,6 +52,10 @@ Examples:
     # The approved opinions of two volumes.
     docker exec scanning-daemon python manage.py \\
         list_approved_redaction_overlaps 2845 2702
+
+    # One volume, with the start of each block.
+    docker exec scanning-daemon python manage.py \\
+        list_approved_redaction_overlaps 2845 --text
 
     # Every volume, only the blocks the next build would cut or drop,
     # into a file.
@@ -75,7 +83,7 @@ from scanning.models import (
 #: daemon's pod, so its memory is the daemon's.
 CHUNK_SIZE = 100
 
-#: How much of a block's text a line shows.
+#: How much of a block's text a line shows under ``--text``.
 EXCERPT = 60
 
 #: What the verdict of the next build would do with the block.
@@ -88,7 +96,7 @@ FULL = "full"
 UNITS = "units"
 GROUP = "group"
 
-#: The columns of a line, in order.
+#: The columns of a line, in order. ``--text`` adds :data:`TEXT` last.
 COLUMNS = (
     "scan",
     "opinion",
@@ -102,8 +110,8 @@ COLUMNS = (
     "rect_type",
     "fill",
     "human",
-    "text",
 )
+TEXT = "text"
 
 
 def effect_of(share: float) -> str:
@@ -185,6 +193,7 @@ def overlapped_blocks(
     engine_documents: dict[str, dict] | None = None,
     min_share: float = 0.0,
     white: bool = False,
+    with_text: bool = False,
 ) -> Iterator[dict]:
     """Yield the blocks of an ensemble document a redaction reaches into.
 
@@ -203,6 +212,8 @@ def overlapped_blocks(
     :param min_share: The least covered share to list; a block is
         listed only when its share is above zero and at least this.
     :param white: Whether a white box counts.
+    :param with_text: Whether a block carries the start of its text,
+        as :data:`TEXT`.
     :returns: One dict per block, with the keys of :data:`COLUMNS` but
         ``scan`` and ``opinion``.
     :rtype: Iterator[dict]
@@ -231,7 +242,7 @@ def overlapped_blocks(
                     share, hit = found, rect
             if hit is None or share < min_share:
                 continue
-            yield {
+            block = {
                 "pdf_page": page.get("pdf_page"),
                 "section": group.get("section") or "",
                 "block": group.get("id"),
@@ -242,8 +253,10 @@ def overlapped_blocks(
                 "rect_type": hit.get("rect_type") or "",
                 "fill": hit.get("fill") or "",
                 "human": bool(group.get("human")),
-                "text": " ".join(text.split())[:EXCERPT],
             }
+            if with_text:
+                block[TEXT] = " ".join(text.split())[:EXCERPT]
+            yield block
 
 
 def approved_rows() -> QuerySet:
@@ -303,6 +316,15 @@ class Command(BaseCommand):
             help="Count the white boxes too (margin strips, running heads).",
         )
         parser.add_argument(
+            "--text",
+            action="store_true",
+            help=(
+                f"Add the first {EXCERPT} characters of each block as a "
+                "last column. A line holds no text of the opinion "
+                "otherwise."
+            ),
+        )
+        parser.add_argument(
             "--csv",
             dest="csv_path",
             help="Write the lines to this file as CSV, and only the "
@@ -333,19 +355,23 @@ class Command(BaseCommand):
         if pks:
             rows = rows.filter(scan_id__in=pks)
 
+        columns = COLUMNS + ((TEXT,) if options["text"] else ())
         if not options["csv_path"]:
-            self.walk(rows, options, None)
+            self.walk(rows, options, columns, None)
             return
         with open(options["csv_path"], "w", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=COLUMNS)
+            writer = csv.DictWriter(handle, fieldnames=columns)
             writer.writeheader()
-            self.walk(rows, options, writer)
+            self.walk(rows, options, columns, writer)
 
-    def walk(self, rows: QuerySet, options: dict, writer) -> None:
+    def walk(
+        self, rows: QuerySet, options: dict, columns: tuple, writer
+    ) -> None:
         """Read every opinion of ``rows`` and write its lines and the totals.
 
         :param rows: The approved opinions to read.
         :param options: Parsed CLI options.
+        :param columns: The columns of a line, in order.
         :param writer: The ``csv.DictWriter`` of the ``--csv`` file, or
             None to write the lines to the output.
         :return: None.
@@ -392,7 +418,7 @@ class Command(BaseCommand):
                     writer.writerow(line)
                     continue
                 self.stdout.write(
-                    "\t".join(str(line[name]) for name in COLUMNS)
+                    "\t".join(str(line[name]) for name in columns)
                 )
         self.stdout.write(
             f"{blocks} block(s) in {len(with_blocks)} of {read} approved "
@@ -423,8 +449,11 @@ class Command(BaseCommand):
         :rtype: list[dict]
         """
         white, least = options["white"], options["min_share"]
+        with_text = options["text"]
         candidates = list(
-            overlapped_blocks(document, rects_by_page, white=white)
+            overlapped_blocks(
+                document, rects_by_page, white=white, with_text=with_text
+            )
         )
         if not candidates:
             return []
@@ -438,6 +467,11 @@ class Command(BaseCommand):
             return [block for block in candidates if block["share"] >= least]
         return list(
             overlapped_blocks(
-                document, rects_by_page, engine_documents, least, white
+                document,
+                rects_by_page,
+                engine_documents,
+                least,
+                white,
+                with_text,
             )
         )

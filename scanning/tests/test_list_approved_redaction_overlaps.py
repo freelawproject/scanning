@@ -208,7 +208,14 @@ class TestTheMeasure(ScanningTestCase):
         self.assertEqual(blocks[0]["redaction"], 7)
         self.assertEqual(blocks[0]["rect_type"], "headnote")
         self.assertEqual(blocks[0]["pdf_page"], 1)
-        self.assertEqual(blocks[0]["text"], "The court held.")
+
+    def test_a_block_holds_no_text_unless_asked(self):
+        box = [rect(30, 100, 300, 210)]
+
+        self.assertNotIn("text", self.blocks(box)[0])
+        self.assertEqual(
+            self.blocks(box, with_text=True)[0]["text"], "The court held."
+        )
 
     def test_a_box_over_half_the_block_is_partial(self):
         blocks = self.blocks([rect(30, 100, 300, 154)])
@@ -268,7 +275,9 @@ class TestTheMeasure(ScanningTestCase):
     def test_the_text_is_an_excerpt_on_one_line(self):
         doc = document(group(text="The court\nheld " + "that " * 30))
 
-        text = self.blocks([rect(30, 100, 300, 210)], doc)[0]["text"]
+        text = self.blocks([rect(30, 100, 300, 210)], doc, with_text=True)[0][
+            "text"
+        ]
 
         self.assertEqual(len(text), 60)
         self.assertNotIn("\n", text)
@@ -383,6 +392,28 @@ class TestTheCommand(ScanningTestCase):
         self.call("--all")
 
         self.assertEqual(self.load.call_count, 0)
+
+    def test_a_line_holds_no_text_unless_asked(self):
+        out, _err = self.call("--all")
+        self.assertNotIn("The court held.", out)
+
+        out, _err = self.call("--all", "--text")
+        self.assertEqual(
+            out.splitlines()[0].split("\t")[-1], "The court held."
+        )
+
+    def test_the_csv_has_the_text_column_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "overlaps.csv"
+
+            self.call("--all", "--csv", str(path))
+            plain = path.read_text()
+            self.call("--all", "--text", "--csv", str(path))
+            asked = path.read_text()
+
+        self.assertNotIn("text", plain.splitlines()[0].split(","))
+        self.assertNotIn("The court held.", plain)
+        self.assertIn("The court held.", asked)
 
     def test_an_opinion_not_approved_is_not_read(self):
         OpinionFactory(
