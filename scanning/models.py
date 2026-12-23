@@ -2880,6 +2880,13 @@ class OpinionCheck(models.TextChoices):
         "foreign_footnotes",
         "Footnotes of the opinion before are left out",
     )
+    # A redaction covers too little of a block to take it out of the
+    # text, so the block stays whole (``opinion_ocr.small_cover``,
+    # #720).
+    SMALL_REDACTION = (
+        "small_redaction",
+        "A redaction covers a small part of a block",
+    )
 
 
 #: The checks a curator may dismiss. The two stale checks are facts
