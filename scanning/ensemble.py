@@ -202,6 +202,7 @@ from scanning.models import (
     OpinionFindingDismissal,
     OpinionReviewStatus,
     OpinionText,
+    Redaction,
     Scan,
     Status,
 )
@@ -401,6 +402,7 @@ ENSEMBLE_CHECKS = frozenset(
         OpinionCheck.FIGURE_ONE_ENGINE,
         OpinionCheck.FIGURE_TO_CHECK,
         OpinionCheck.FOREIGN_FOOTNOTES,
+        OpinionCheck.REDACTION_RUN_ON,
     }
 )
 
@@ -1865,6 +1867,15 @@ def _merge(
         # margin under the strip), and no card asks about it.
         and _letters(m["text"]) >= PARTIAL_MIN_LETTERS
     ]
+    # The words a redaction of text took, for :func:`mark_run_ons`. A
+    # margin box whites out the paper beside the print, and what an
+    # engine read under one is no block of the text (a reading of an
+    # empty half column, on a real volume).
+    hidden = " ".join(
+        plain(m["text"])
+        for m in redacted
+        if m["exclusion"].get("rect_type") != Redaction.MARGIN_TYPE
+    )
     # Whether this engine read a word here that no exclusion covers.
     clean = any(plain(m["text"]) for m in kept)
     # A member a curated picture took although the box covers only
@@ -1894,6 +1905,18 @@ def _merge(
         # The fold of the words the verdict took (``compare_text``),
         # for :func:`_dropped_alike`: a key and never the words.
         "hidden_key": compare_text(" ".join(plain(m["text"]) for m in out)),
+        # Whether a redaction of text took words here, and how they
+        # start and end, for :func:`mark_run_ons` (#718): flags and
+        # never the words.
+        "hidden_text": bool(hidden),
+        "hidden_lower": opens_low(hidden),
+        "hidden_open": ends_open(hidden),
+        # Whether the neighbour's mask covers a member a redaction took
+        # (``opinion_ocr.verdict``): the neighbour's text, not this
+        # opinion's.
+        "hidden_outside": any(
+            (m["exclusion"] or {}).get("outside") for m in redacted
+        ),
         "reason": (
             (excluded[0]["exclusion"] or {}).get("reason") if excluded else ""
         ),
@@ -1918,6 +1941,44 @@ def _merge(
 #: The least letters and digits of a reading a box covers in part for
 #: the ``PARTIAL_REDACTION`` card to count it: fewer is a speck.
 PARTIAL_MIN_LETTERS = 3
+
+#: The least ``opinion_ocr.SCHEMA_VERSION`` of the engine documents
+#: for :func:`mark_run_ons` to read an opinion (#718).
+RUN_ON_GLUE = 10
+
+#: The marks a block may end with and still run on (#718), beside a
+#: letter: a comma, and the hyphen or dash of a word cut at the line.
+RUN_ON_MARKS = ",-\u2010\u2011\u2013\u2014"
+
+
+def opens_low(text: str) -> bool:
+    """Return whether a text starts with a lower-case letter.
+
+    The start of a block that goes on from another one (#718): a
+    sentence, a heading and a numbered paragraph start otherwise.
+
+    :param text: The text of a block.
+    :returns: Whether its first character is a lower-case letter.
+    :rtype: bool
+    """
+    return text.lstrip()[:1].islower()
+
+
+def ends_open(text: str) -> bool:
+    """Return whether a text stops inside a sentence.
+
+    The end of a block that goes on in another one (#718): a letter, a
+    comma, or the hyphen of a cut word. A block that ends in a full
+    stop, a number, a bracket or a quotation mark is not read as open,
+    so a citation or a heading at the foot of a column pairs with
+    nothing.
+
+    :param text: The text of a block.
+    :returns: Whether its last character leaves the sentence open.
+    :rtype: bool
+    """
+    last = text.rstrip()[-1:]
+    return last.isalpha() or (bool(last) and last in RUN_ON_MARKS)
 
 
 def _letters(text: str) -> int:
@@ -3655,6 +3716,10 @@ def _counts() -> dict:
         # took although it covers only part of them.
         "figures": 0,
         "figure_partial": 0,
+        # The kept blocks that go on from, or into, a redacted block
+        # across a column or a page break (#718), the
+        # ``REDACTION_RUN_ON`` card.
+        "run_on": 0,
     }
 
 
@@ -4165,6 +4230,7 @@ def build_page(
     pages: dict[str, dict],
     page_in_opinion: int,
     edits: list[dict] | None = None,
+    flow: list[dict] | None = None,
 ) -> dict:
     """Return the ensemble of one page of one opinion.
 
@@ -4172,6 +4238,9 @@ def build_page(
     :param page_in_opinion: The 0-based page of the opinion.
     :param edits: The standing human edits of this page's address
         (:func:`edit_entries`, #376).
+    :param flow: A list this call fills with the body blocks of the
+        page in reading order (:func:`_flow_item`), for
+        :func:`mark_run_ons`. Left out, nothing is recorded.
     :returns: The page entry of the document.
     :rtype: dict
     """
@@ -4369,6 +4438,8 @@ def build_page(
                     "kind": read_back["kind"],
                 }
             )
+            if flow is not None and (item := _flow_item(group, by_hand)):
+                flow.append(item)
             entry["dropped"].append(
                 {
                     # The place of the drop in the reading order (#375):
@@ -4491,6 +4562,9 @@ def build_page(
                 "kind": read_back["kind"],
                 "list": read_back["list"],
                 "marks": read_back["marks"],
+                # Set by :func:`mark_run_ons` (#718), which reads the
+                # pages of the opinion together.
+                "run_on": False,
                 "engines": {
                     name: {
                         "ids": unit["ids"],
@@ -4514,6 +4588,10 @@ def build_page(
             }
         )
         sequence.append(entry["groups"][-1])
+        if flow is not None and (
+            item := _flow_item(group, None, entry["groups"][-1])
+        ):
+            flow.append(item)
         if read_back["kind"] == markup.TABLE:
             entry["groups"][-1]["table"] = read_back["table"] or []
         entry["counts"][read_back["agreement"]] += 1
@@ -4582,6 +4660,116 @@ def build_page(
     entry["unresolved_edits"] = unresolved
     entry["counts"]["unresolved_edits"] = len(unresolved)
     return entry
+
+
+def _flow_item(
+    group: dict, by_hand: dict | None, kept: dict | None = None
+) -> dict | None:
+    """Return the entry of one block in the body's flow, or None.
+
+    The flow is what :func:`mark_run_ons` reads across a break: the
+    opinion's own text blocks of the body band of the body section, in
+    reading order, kept or under a redaction. The running head and the
+    foot are other bands, the footnotes are another section with a flow
+    of their own, and a picture holds no sentence. A block a person
+    took out, the page number, a block the frame took, a redaction
+    over no word (a key symbol) and the words under a margin box are
+    not text of the flow.
+
+    Nor is the neighbour's text. On a page two opinions share, most of
+    the neighbour is under its mask, but a redaction over one of its
+    blocks names itself first (``opinion_ocr.verdict``). The columns of
+    an opinion's last page are balanced, so the next opinion's headnote
+    sits at the foot of the left column and this opinion's text goes on
+    at the top of the right one: read as this opinion's, a run-on that
+    is none. The verdict says ``outside`` on such a redaction, and the
+    block is left out.
+
+    :param group: One placed group of :func:`build_page`.
+    :param by_hand: The edit that dropped the group, or None.
+    :param kept: The group's entry in the page, or None for a drop.
+    :returns: ``{group, column, lower, open}``, with the page's entry
+        under ``group`` or None for a redacted block; None for a block
+        outside the flow.
+    :rtype: dict | None
+    """
+    if (
+        group["section"] != BODY
+        or group["band"] != "body"
+        or group.get("figure")
+    ):
+        return None
+    if kept is not None:
+        return {
+            "group": kept,
+            "column": group["column"],
+            "lower": opens_low(kept["text"]),
+            "open": ends_open(kept["text"]),
+        }
+    if by_hand or not group["excluded"] or group["reason"] != "redaction":
+        return None
+    units = list(group["engines"].values())
+    if any(unit.get("hidden_outside") for unit in units) or not any(
+        unit.get("hidden_text") for unit in units
+    ):
+        return None
+    return {
+        "group": None,
+        "column": group["column"],
+        # One engine is enough: the engines cut a column into blocks
+        # at different places, and the cut that shows the run-on is
+        # the one to act on.
+        "lower": any(unit.get("hidden_lower") for unit in units),
+        "open": any(unit.get("hidden_open") for unit in units),
+    }
+
+
+def mark_run_ons(flows: list[list[dict]]) -> int:
+    """Mark the kept blocks a redacted block runs on into, or from.
+
+    A block of the print can run past the foot of a column and go on at
+    the top of the next column or page (#718). Each part is a block of
+    its own here, judged against the boxes of its own place, so a
+    redaction drawn over one part alone leaves the other part in the
+    text and no other check asks. This one reads every break of the
+    body's flow (:func:`_flow_item`): the last block of the left column
+    against the first of the right one, and the last block of a page
+    against the first of the next. When exactly one of the two is under
+    a redaction and the words run on (the first block stops inside a
+    sentence, :func:`ends_open`, and the second starts in lower case,
+    :func:`opens_low`), the kept one gets ``run_on``.
+
+    Both directions count: a box that stops at the foot of a column,
+    and a box that starts at the top of one. A block that goes on with
+    a capital letter or a number is not seen, and a headnote that ends
+    where its column does pairs with nothing, because it ends in a full
+    stop.
+
+    :param flows: One list per page of the opinion, in page order, as
+        :func:`build_page` fills them.
+    :returns: How many groups were marked.
+    :rtype: int
+    """
+    count = 0
+    for index, flow in enumerate(flows):
+        breaks = [
+            (tail, head)
+            for tail, head in zip(flow, flow[1:])
+            if tail["column"] == "L" and head["column"] == "R"
+        ]
+        following = flows[index + 1] if index + 1 < len(flows) else []
+        if flow and following:
+            breaks.append((flow[-1], following[0]))
+        for tail, head in breaks:
+            if (tail["group"] is None) == (head["group"] is None):
+                continue
+            kept = tail["group"] or head["group"]
+            if kept["run_on"]:
+                continue
+            if tail["open"] and head["lower"]:
+                kept["run_on"] = True
+                count += 1
+    return count
 
 
 def _figure_entry(group: dict, group_id: int, offset: int) -> dict:
@@ -4816,6 +5004,7 @@ def build_document(
         by_address.setdefault(address, []).append(edit)
 
     pages = []
+    flows: list[list[dict]] = []
     counts = _counts()
     for page_in_opinion in range(opinion.page_count):
         of_page = {}
@@ -4829,12 +5018,27 @@ def build_document(
                 )
             of_page[engine] = page
         address = detections.source_of_entry(of_page[engines[0]])
+        flows.append([])
         entry = build_page(
-            of_page, page_in_opinion, by_address.pop(address, [])
+            of_page, page_in_opinion, by_address.pop(address, []), flows[-1]
+        )
+        pages.append(entry)
+    # The run-ons are read across the pages (#718), so they are marked
+    # once every page is built, and counted before the document's sums.
+    # A document of the glue before the ``outside`` of a redaction
+    # cannot tell the neighbour's headnote from this opinion's, so its
+    # opinion is not read until it is glued again.
+    if all(
+        (documents[engine].get("schema_version") or 0) >= RUN_ON_GLUE
+        for engine in engines
+    ):
+        mark_run_ons(flows)
+    for entry in pages:
+        entry["counts"]["run_on"] = sum(
+            1 for group in entry["groups"] if group.get("run_on")
         )
         for key, value in entry["counts"].items():
             counts[key] += value
-        pages.append(entry)
     homeless = [
         _unresolved(edit, EDIT_NO_PAGE)
         for page_edits in by_address.values()
@@ -5375,6 +5579,20 @@ def rebuild_findings(opinion: Opinion, document: dict) -> int:
                     page_number + 1,
                     card.message,
                 )
+        if counts.get("run_on"):
+            # One part of a block that runs across a break is under a
+            # redaction and the other is in the text (#718). The words
+            # decide it, so a person looks: a warning.
+            cards.append(
+                _card(
+                    opinion,
+                    page_number,
+                    OpinionCheck.REDACTION_RUN_ON,
+                    Issue.Severity.WARNING,
+                    _run_on_message(counts["run_on"]),
+                    standing,
+                )
+            )
         if counts.get("figures") or counts.get("figure_partial"):
             cards.append(
                 _card(
@@ -5499,6 +5717,20 @@ def _unread_message(page: dict) -> str:
             "and nothing could be aligned. The page has no text."
         )
     return "No engine read this page, so it has no text."
+
+
+def _run_on_message(count: int) -> str:
+    """Return the line of one ``REDACTION_RUN_ON`` card (#718).
+
+    :param count: The groups of the page :func:`mark_run_ons` marked.
+    :returns: The message.
+    :rtype: str
+    """
+    return (
+        f"{count} block(s) on this page read as one text with a redacted "
+        "block across a column or page break, and no redaction covers "
+        "them. Check that the redaction covers the whole block."
+    )
 
 
 def _partial_message(page: dict) -> str:

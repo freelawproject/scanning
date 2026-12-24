@@ -179,8 +179,9 @@ logger = logging.getLogger(__name__)
 #: (#419); 7 takes the bullet of a list item off its text and marks
 #: every item with an ``li`` mark (#428); 8 gives a picture unit the
 #: ``figure`` kind (#463); 9 puts the syllabus zone beside the footnote
-#: and blockquote zones (#518).
-SCHEMA_VERSION = 9
+#: and blockquote zones (#518); 10 says on a redaction's verdict when
+#: the neighbour's mask covers the unit too (``outside``, #718).
+SCHEMA_VERSION = 10
 
 #: The redaction types whose box can delete the bracket token of the
 #: unit it touches (#373). A curator fixes a bracket the model missed
@@ -1549,7 +1550,8 @@ def verdict(
     """Return one unit's ``(exclusion, share)``.
 
     A redaction that covers :data:`EXCLUDE_SHARE` or more of the unit
-    names itself; else a neighbour's mask that does; else the printed
+    names itself, with ``outside`` when a neighbour's mask covers that
+    much of it too; else a neighbour's mask that does; else the printed
     page number, when the unit sits in the head or the foot zone and
     one of its lines ends in the approved number of its page (#396).
     A cover below :data:`FULL_SHARE` on the page number's unit is the
@@ -1611,6 +1613,11 @@ def verdict(
             "redaction_id": hit.get("id"),
             "fill": hit.get("fill") or "",
         }
+        if out_share >= EXCLUDE_SHARE:
+            # The redaction names itself first, and the unit is the
+            # neighbour's all the same: a reader that asks whose text a
+            # redaction took reads it here (#718).
+            exclusion["outside"] = True
     elif out_share >= EXCLUDE_SHARE:
         exclusion = {"reason": "outside"}
     elif page_number:
