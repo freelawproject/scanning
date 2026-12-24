@@ -3688,3 +3688,42 @@ class TestWithPictures(OpinionOcrTestCase):
             self.run_command(
                 "--with-pictures", "--opinion", str(self.opinion.pk)
             )
+
+
+class TestTheNeighboursRedaction(TestCase):
+    """A redaction names itself before the neighbour's mask, and says
+    when the mask covers the unit too (#718)."""
+
+    BOX = [100.0, 100.0, 300.0, 200.0]
+    RECT = {
+        "id": 3,
+        "rect_type": "headnote",
+        "fill": "black",
+        "x0": 90.0,
+        "y0": 90.0,
+        "x1": 310.0,
+        "y1": 210.0,
+    }
+    MASK = {"x0": 0.0, "y0": 150.0, "x1": 612.0, "y1": 792.0}
+
+    def test_a_redaction_under_the_mask_says_outside(self):
+        exclusion, share = opinion_ocr.verdict(
+            self.BOX, [self.RECT], [self.MASK]
+        )
+
+        self.assertEqual(exclusion["reason"], "redaction")
+        self.assertIs(exclusion["outside"], True)
+        self.assertEqual(share, 1.0)
+
+    def test_a_redaction_alone_does_not(self):
+        exclusion, _ = opinion_ocr.verdict(self.BOX, [self.RECT], [])
+
+        self.assertEqual(exclusion["reason"], "redaction")
+        self.assertNotIn("outside", exclusion)
+
+    def test_a_mask_that_grazes_the_unit_does_not_count(self):
+        graze = {**self.MASK, "y0": 195.0}
+
+        exclusion, _ = opinion_ocr.verdict(self.BOX, [self.RECT], [graze])
+
+        self.assertNotIn("outside", exclusion)

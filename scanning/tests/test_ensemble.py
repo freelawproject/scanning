@@ -6437,3 +6437,358 @@ class TestThePartialCoverVote(TestCase):
         }
 
         self.assertFalse(ensemble._partial_cover(merged))
+
+
+# ── a redacted block that runs on (#718) ─────────────────────────────
+#: The verdict of a unit under a headnote box.
+REDACTED = {
+    "reason": "redaction",
+    "rect_type": "headnote",
+    "redaction_id": 7,
+    "fill": "black",
+}
+#: The two columns of a page of print, in points.
+COLUMN_X = {"L": (36, 288), "R": (324, 576)}
+
+
+def column_block(index, column, top, bottom, text, exclusion=None) -> dict:
+    """One unit in one column of a two-column page."""
+    x0, x1 = COLUMN_X[column]
+    return unit(
+        "dots_mocr",
+        index,
+        (x0, top, x1, bottom),
+        text,
+        exclusion,
+        1.0 if exclusion else 0.0,
+    )
+
+
+class TestTheRunOnWords(TestCase):
+    def test_a_block_that_goes_on_starts_in_lower_case(self):
+        for text, expected in (
+            ("tion without argument.", True),
+            ("  store, alleging injury.", True),
+            ("The court held.", False),
+            ("2. Appeal and Error", False),
+            ("(b) the second", False),
+            ("", False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(ensemble.opens_low(text), expected)
+
+    def test_a_block_that_goes_on_stops_inside_a_sentence(self):
+        for text, expected in (
+            ("because the zone was related to pub-", True),
+            ("against the operator of a retail", True),
+            ("the parties, the court, ", True),
+            ("in the ordinary course\u2014", True),
+            ("The court affirmed.", False),
+            ("485 S.W.2d 752, 757 (1972)", False),
+            ("See 17 U.S.C.A. § 107", False),
+            ('the "plain error"', False),
+            ("", False),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(ensemble.ends_open(text), expected)
+
+
+class TestTheRunOn(TestCase):
+    """A block that runs across a column or a page break with a
+    redaction on one side only marks the kept side."""
+
+    def run_ons(self, *pages, zones=()):
+        """Build the pages of one opinion and mark their run-ons."""
+        entries, flows = [], []
+        for number, units_of_page in enumerate(pages):
+            flows.append([])
+            entries.append(
+                ensemble.build_page(
+                    {"dots_mocr": engine_page(list(units_of_page), zones)},
+                    number,
+                    None,
+                    flows[-1],
+                )
+            )
+        return entries, ensemble.mark_run_ons(flows)
+
+    def marked(self, entry) -> list[str]:
+        return [g["text"] for g in entry["groups"] if g["run_on"]]
+
+    def test_a_redacted_block_that_goes_on_in_the_next_column(self):
+        """The headnote box stops at the foot of the left column, and
+        the rest of the headnote is in the text."""
+        (page,), count = self.run_ons(
+            [
+                column_block(0, "L", 100, 300, "The caption."),
+                column_block(
+                    1, "L", 320, 700, "Zone was related to pub-", REDACTED
+                ),
+                column_block(2, "R", 100, 300, "lic park, the court held."),
+                column_block(3, "R", 320, 700, "The opinion begins."),
+            ]
+        )
+
+        self.assertEqual(count, 1)
+        self.assertEqual(self.marked(page), ["lic park, the court held."])
+        self.assertNotIn("related", json.dumps(page))
+
+    def test_a_redacted_block_that_started_in_the_column_before(self):
+        """The other direction: the box starts at the top of the right
+        column, and the start of the block is in the text."""
+        (page,), count = self.run_ons(
+            [
+                column_block(0, "L", 100, 300, "The caption."),
+                column_block(1, "L", 320, 700, "Customer brought action"),
+                column_block(
+                    2, "R", 100, 300, "against the store. Affirmed.", REDACTED
+                ),
+                column_block(3, "R", 320, 700, "The opinion begins."),
+            ]
+        )
+
+        self.assertEqual(count, 1)
+        self.assertEqual(self.marked(page), ["Customer brought action"])
+
+    def test_a_redacted_block_that_goes_on_on_the_next_page(self):
+        first, second = (
+            [
+                column_block(0, "L", 100, 700, "The caption."),
+                column_block(
+                    1, "R", 100, 700, "Statute in effect at the", REDACTED
+                ),
+            ],
+            [
+                column_block(0, "L", 100, 300, "time of the offense."),
+                column_block(1, "L", 320, 700, "The opinion begins."),
+                column_block(2, "R", 100, 700, "It goes on here."),
+            ],
+        )
+
+        (one, two), count = self.run_ons(first, second)
+
+        self.assertEqual(count, 1)
+        self.assertEqual(self.marked(one), [])
+        self.assertEqual(self.marked(two), ["time of the offense."])
+
+    def test_a_headnote_that_ends_with_its_column_marks_nothing(self):
+        """The daily shape: the last headnote ends in a full stop at
+        the foot of the column, and the court's text starts the next."""
+        (page,), count = self.run_ons(
+            [
+                column_block(0, "L", 100, 300, "The caption."),
+                column_block(
+                    1, "L", 320, 700, "The court affirmed.", REDACTED
+                ),
+                column_block(2, "R", 100, 300, "appeal from the circuit."),
+                column_block(3, "R", 320, 700, "The opinion begins."),
+            ]
+        )
+
+        self.assertEqual(count, 0)
+        self.assertEqual(self.marked(page), [])
+
+    def test_a_block_that_starts_with_a_capital_marks_nothing(self):
+        (page,), count = self.run_ons(
+            [
+                column_block(0, "L", 100, 300, "The caption."),
+                column_block(
+                    1, "L", 320, 700, "Original Proceeding", REDACTED
+                ),
+                column_block(2, "R", 100, 300, "Judge Smith, for the court."),
+                column_block(3, "R", 320, 700, "The opinion begins."),
+            ]
+        )
+
+        self.assertEqual(count, 0)
+
+    def test_two_parts_under_a_redaction_mark_nothing(self):
+        (page,), count = self.run_ons(
+            [
+                column_block(0, "L", 100, 300, "The caption."),
+                column_block(
+                    1, "L", 320, 700, "Zone was related to pub-", REDACTED
+                ),
+                column_block(2, "R", 100, 300, "lic park.", REDACTED),
+                column_block(3, "R", 320, 700, "The opinion begins."),
+            ]
+        )
+
+        self.assertEqual(count, 0)
+
+    def test_the_court_s_own_text_across_a_column_marks_nothing(self):
+        (page,), count = self.run_ons(
+            [
+                column_block(0, "L", 100, 300, "The caption."),
+                column_block(1, "L", 320, 700, "The court held that the"),
+                column_block(2, "R", 100, 300, "statute applies."),
+                column_block(3, "R", 320, 700, "It goes on here."),
+            ]
+        )
+
+        self.assertEqual(count, 0)
+
+    def test_a_footnote_under_the_block_does_not_part_the_two(self):
+        """The footnote at the foot of the column is another flow: the
+        redacted block is still the last of the body there, and the
+        footnote is never the block that goes on."""
+        zone = [30, 600, 300, 720]
+        (page,), count = self.run_ons(
+            [
+                column_block(0, "L", 100, 300, "The caption."),
+                column_block(
+                    1, "L", 320, 580, "Zone was related to pub-", REDACTED
+                ),
+                column_block(4, "L", 610, 700, "1. We heard argument by"),
+                column_block(2, "R", 100, 300, "lic park, the court held."),
+                column_block(3, "R", 320, 700, "The opinion begins."),
+            ],
+            zones=[zone],
+        )
+
+        self.assertEqual(count, 1)
+        self.assertEqual(self.marked(page), ["lic park, the court held."])
+
+    def test_the_neighbour_s_headnote_is_not_this_opinion_s(self):
+        """The last page of an opinion has balanced columns: the next
+        opinion's headnote is at the foot of the left one, under its
+        box and the mask, and this opinion's text goes on at the top of
+        the right one."""
+        theirs = {**REDACTED, "outside": True}
+        (page,), count = self.run_ons(
+            [
+                column_block(0, "L", 100, 300, "The court finds that the"),
+                column_block(
+                    1, "L", 320, 700, "Background: owners brought", theirs
+                ),
+                column_block(2, "R", 100, 300, "identifications were good."),
+                column_block(3, "R", 320, 700, "All concur."),
+            ]
+        )
+
+        self.assertEqual(count, 0)
+        self.assertEqual(self.marked(page), [])
+
+    def test_the_running_head_of_the_next_page_is_stepped_over(self):
+        head = {**REDACTED, "rect_type": "PAGE_HEADER"}
+        first, second = (
+            [
+                column_block(0, "L", 100, 700, "The caption."),
+                column_block(
+                    1, "R", 100, 700, "Statute in effect at the", REDACTED
+                ),
+            ],
+            [
+                unit(
+                    "dots_mocr", 0, (200, 20, 400, 45), "SMITH v. JONES", head
+                ),
+                column_block(1, "L", 100, 300, "time of the offense."),
+                column_block(2, "L", 320, 700, "The opinion begins."),
+                column_block(3, "R", 100, 700, "It goes on here."),
+            ],
+        )
+
+        (_, two), count = self.run_ons(first, second)
+
+        self.assertEqual(count, 1)
+        self.assertEqual(self.marked(two), ["time of the offense."])
+
+    def test_a_redaction_over_no_word_is_stepped_over(self):
+        """A key symbol under its box holds no sentence."""
+        (page,), count = self.run_ons(
+            [
+                column_block(0, "L", 100, 300, "The caption."),
+                column_block(1, "L", 320, 600, "The court held that the"),
+                column_block(4, "L", 620, 700, "", REDACTED),
+                column_block(2, "R", 100, 300, "statute applies."),
+                column_block(3, "R", 320, 700, "It goes on here."),
+            ]
+        )
+
+        self.assertEqual(count, 0)
+
+    def test_the_words_under_a_margin_box_are_no_block(self):
+        """A margin box whites out the paper beside the print. An
+        engine that reads words in an empty half column under one has
+        read no block of the text."""
+        margin = {**REDACTED, "rect_type": "margin", "fill": "white"}
+        (page,), count = self.run_ons(
+            [
+                column_block(0, "L", 100, 300, "The court finds that the"),
+                column_block(1, "L", 320, 700, "totality of the", margin),
+                column_block(2, "R", 100, 300, "circumstances are clear."),
+                column_block(3, "R", 320, 700, "All concur."),
+            ]
+        )
+
+        self.assertEqual(count, 0)
+
+    def test_every_group_says_whether_it_runs_on(self):
+        page = ensemble.build_page(
+            {
+                "dots_mocr": engine_page(
+                    [column_block(0, "L", 100, 300, "The caption.")]
+                )
+            },
+            0,
+        )
+
+        self.assertEqual([g["run_on"] for g in page["groups"]], [False])
+        self.assertEqual(page["counts"]["run_on"], 0)
+
+
+class TestTheRunOnOfAnOpinion(EnsembleTestCase):
+    def documents_of(self, version) -> dict:
+        """The engine documents of the fixture, with a headnote box
+        that stops at the foot of the first page."""
+        self.redact(1, BODY_B_PT)
+        opinion = self.glue()
+        documents = ensemble.load_documents(opinion)
+        for document in documents.values():
+            document["schema_version"] = version
+            for unit_of_page in document["pages"][0]["units"]:
+                if unit_of_page["text"].startswith("body B"):
+                    unit_of_page["text"] = "the statute in effect at the"
+            for unit_of_page in document["pages"][1]["units"]:
+                if unit_of_page["text"].startswith("body A"):
+                    unit_of_page["text"] = "time of the offense."
+        return documents
+
+    def test_the_document_counts_the_run_on_on_its_page(self):
+        documents = self.documents_of(opinion_ocr.SCHEMA_VERSION)
+
+        document = ensemble.build_document(self.opinion, documents)
+
+        self.assertEqual(
+            [page["counts"]["run_on"] for page in document["pages"]][:2],
+            [0, 1],
+        )
+        self.assertEqual(document["counts"]["run_on"], 1)
+        marked = [g for g in document["pages"][1]["groups"] if g["run_on"]]
+        self.assertEqual([g["text"] for g in marked], ["time of the offense."])
+
+    def test_a_document_of_the_glue_before_is_not_read(self):
+        """It cannot tell the neighbour's headnote from this opinion's,
+        so it waits for the glue."""
+        documents = self.documents_of(ensemble.RUN_ON_GLUE - 1)
+
+        document = ensemble.build_document(self.opinion, documents)
+
+        self.assertEqual(document["counts"]["run_on"], 0)
+
+
+class TestTheRunOnCard(TestTheFindings):
+    def test_a_run_on_is_its_own_card(self):
+        cards = self.rebuild(run_on=2)
+
+        self.assertEqual(
+            [c.check_name for c in cards], [OpinionCheck.REDACTION_RUN_ON]
+        )
+        self.assertEqual(cards[0].severity, Issue.Severity.WARNING)
+        self.assertIn("2 block(s)", cards[0].message)
+        self.assertIn(
+            OpinionCheck.REDACTION_RUN_ON, DISMISSABLE_OPINION_CHECKS
+        )
+
+    def test_no_run_on_is_no_card(self):
+        self.assertEqual(self.rebuild(run_on=0), [])
