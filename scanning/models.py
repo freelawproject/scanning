@@ -2880,6 +2880,12 @@ class OpinionCheck(models.TextChoices):
         "foreign_footnotes",
         "Footnotes of the opinion before are left out",
     )
+    # A block that runs across a column or a page break has a redaction
+    # on one side of the break only (``ensemble.mark_run_ons``, #718).
+    REDACTION_RUN_ON = (
+        "redaction_run_on",
+        "A redacted block runs on without a redaction",
+    )
 
 
 #: The checks a curator may dismiss. The two stale checks are facts
