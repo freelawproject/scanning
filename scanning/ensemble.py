@@ -4688,9 +4688,9 @@ def _flow_item(
     :param group: One placed group of :func:`build_page`.
     :param by_hand: The edit that dropped the group, or None.
     :param kept: The group's entry in the page, or None for a drop.
-    :returns: ``{group, column, lower, open}``, with the page's entry
-        under ``group`` or None for a redacted block; None for a block
-        outside the flow.
+    :returns: ``{group, box_pt, column, lower, open}``, with the
+        page's entry under ``group`` or None for a redacted block; None
+        for a block outside the flow.
     :rtype: dict | None
     """
     if (
@@ -4702,6 +4702,7 @@ def _flow_item(
     if kept is not None:
         return {
             "group": kept,
+            "box_pt": group["box_pt"],
             "column": group["column"],
             "lower": opens_low(kept["text"]),
             "open": ends_open(kept["text"]),
@@ -4715,6 +4716,7 @@ def _flow_item(
         return None
     return {
         "group": None,
+        "box_pt": group["box_pt"],
         "column": group["column"],
         # One engine is enough: the engines cut a column into blocks
         # at different places, and the cut that shows the run-on is
@@ -4722,6 +4724,47 @@ def _flow_item(
         "lower": any(unit.get("hidden_lower") for unit in units),
         "open": any(unit.get("hidden_open") for unit in units),
     }
+
+
+def _in_columns(flow: list[dict]) -> list[dict]:
+    """Return a page's flow with its columns told from the blocks.
+
+    :func:`column_boundary` names no column on a page with fewer than
+    two blocks on either side, so a column that is one long block (a
+    headnote that fills it, a paragraph that fills it) reads as a page
+    of one column, in order of height, and its column break is never
+    compared. Here the flow's own boxes say it: every block lies wholly
+    on one side of the middle of their extent, both sides hold a block,
+    and the right side starts above the foot of the left one, which is
+    what a second column does and a block lower on the page does not.
+    Such a flow is returned in reading order, the left side from the
+    top and then the right side, each block with its column.
+
+    :param flow: One page's flow, as :func:`build_page` fills it.
+    :returns: The flow as it is when a block has a column or the
+        blocks do not make two sides; else copies of its entries in
+        reading order, with ``column``. The copies share ``group``.
+    :rtype: list[dict]
+    """
+    if not flow or any(item["column"] for item in flow):
+        return flow
+    boxes = [item["box_pt"] for item in flow]
+    if not all(boxes):
+        return flow
+    middle = (min(b[0] for b in boxes) + max(b[2] for b in boxes)) / 2
+    left = [item for item in flow if item["box_pt"][2] <= middle]
+    right = [item for item in flow if item["box_pt"][0] >= middle]
+    if not left or not right or len(left) + len(right) != len(flow):
+        return flow
+    if min(item["box_pt"][1] for item in right) >= max(
+        item["box_pt"][3] for item in left
+    ):
+        return flow
+    return [
+        {**item, "column": column}
+        for column, side in (("L", left), ("R", right))
+        for item in sorted(side, key=lambda item: item["box_pt"][1])
+    ]
 
 
 def mark_run_ons(flows: list[list[dict]]) -> int:
@@ -4734,7 +4777,8 @@ def mark_run_ons(flows: list[list[dict]]) -> int:
     text and no other check asks. This one reads every break of the
     body's flow (:func:`_flow_item`): the last block of the left column
     against the first of the right one, and the last block of a page
-    against the first of the next. When exactly one of the two is under
+    against the first of the next. A page whose blocks got no column
+    is read by its boxes (:func:`_in_columns`). When exactly one of the two is under
     a redaction and the words run on (the first block stops inside a
     sentence, :func:`ends_open`, and the second starts in lower case,
     :func:`opens_low`), the kept one gets ``run_on``.
@@ -4751,6 +4795,7 @@ def mark_run_ons(flows: list[list[dict]]) -> int:
     :rtype: int
     """
     count = 0
+    flows = [_in_columns(flow) for flow in flows]
     for index, flow in enumerate(flows):
         breaks = [
             (tail, head)
