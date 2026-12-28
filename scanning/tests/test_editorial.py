@@ -96,6 +96,15 @@ class TestTheNote(ScanningTestCase):
         self.assertTrue(editorial.find_notes("[Editors Note: x]"))
         self.assertTrue(editorial.find_notes("[ EDITOR'S NOTE: x]"))
 
+    def test_a_bracketed_note_is_read_in_any_case_and_in_the_plural(self):
+        for text in (
+            "[editor's note: x]",
+            "[Editor's Notes: x]",
+            "[EDITOR'S NOTES: x]",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(editorial.find_notes(text), [(0, len(text))])
+
     def test_a_note_inside_a_sentence_with_no_bracket_is_not_read(self):
         # A court that quotes a statute's annotation writes no bracket,
         # and writes it inside a sentence or with no colon.
@@ -127,9 +136,46 @@ class TestTheNote(ScanningTestCase):
             "EDITOR'S NOTE: x",
             "Editor's Notes: x",
             "Editor's Note : x",
+            "EDITORS NOTES: x",
         ):
             with self.subTest(text=text):
                 self.assertEqual(editorial.find_notes(text), [(0, len(text))])
+
+    def test_a_bare_note_in_italics_or_in_bold_is_read(self):
+        # The reader's text is markdown, and the emphasis closes before
+        # the colon or after it.
+        for text in (
+            "*Editor's Note:* x",
+            "*Editor's Note*: x",
+            "**Editor's Note:** x",
+            "**Editor's Note**: x",
+            "***Editor's Note***: x",
+            "** Editor's Note ** : x",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(editorial.find_notes(text), [(0, len(text))])
+
+    def test_a_bare_note_without_its_capitals_is_not_read(self):
+        # No bracket filters a bare note, so the capitals do: a line of
+        # the court's own text may open with the words in lower case.
+        for text in (
+            "editor's note: the statute was amended in 1989.",
+            "Editor's note: the statute was amended in 1989.",
+            "editor's Note: x",
+            "EDITOR'S Note: x",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(editorial.find_notes(text), [])
+
+    def test_a_long_run_of_asterisks_or_spaces_is_given_up_at_once(self):
+        # Neither a line of asterisks nor a long indent may cost more
+        # than one pass.
+        for text in (
+            "*" * 20000 + "x",
+            " " * 20000 + "Editor's Note" + " " * 20000 + "x",
+        ):
+            with self.subTest(length=len(text)):
+                self.assertEqual(editorial.find_notes(text), [])
 
     def test_a_reporters_note_is_not_read(self):
         # The court's own: Kansas for the judges assigned, Vermont for
