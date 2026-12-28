@@ -320,6 +320,73 @@ class TestTheTextEdit(TestCase):
 
         self.assertEqual(page["unresolved_edits"], [])
 
+    def test_a_base_that_lost_its_headnote_bracket_keeps_the_edit(self):
+        """The glue deletes the bracket the curator deleted by hand (#721)."""
+        dots, mistral = alike((BODY_A_PT, "The cour held that"))
+
+        page = page_with(
+            dots,
+            mistral,
+            [
+                entry(
+                    OpinionEdit.Kind.TEXT,
+                    BODY_A_PT,
+                    base_text="[10, 11, 12] The cour held that",
+                    text="The court held that",
+                )
+            ],
+        )
+
+        group = group_at(page, BODY_A_PT)
+        self.assertEqual(page["unresolved_edits"], [])
+        self.assertEqual(group["agreement"], ensemble.HUMAN)
+        self.assertEqual(group["text"], "The court held that")
+
+    def test_an_edit_that_kept_the_bracket_waits(self):
+        """Applied as typed, it would write the bracket back."""
+        dots, mistral = alike((BODY_A_PT, "The cour held that"))
+
+        page = page_with(
+            dots,
+            mistral,
+            [
+                entry(
+                    OpinionEdit.Kind.TEXT,
+                    BODY_A_PT,
+                    base_text="[10, 11, 12] The cour held that",
+                    text="[10, 11, 12] The court held that",
+                )
+            ],
+        )
+
+        self.assertIsNone(group_at(page, BODY_A_PT)["human"])
+        self.assertEqual(
+            [e["reason"] for e in page["unresolved_edits"]],
+            [ensemble.EDIT_BASE_CHANGED],
+        )
+
+    def test_a_base_that_lost_more_than_its_bracket_waits(self):
+        """Other words changed too, so the judgement is of another text."""
+        dots, mistral = alike((BODY_A_PT, "The panel held that"))
+
+        page = page_with(
+            dots,
+            mistral,
+            [
+                entry(
+                    OpinionEdit.Kind.TEXT,
+                    BODY_A_PT,
+                    base_text="[10, 11, 12] The cour held that",
+                    text="The court held that",
+                )
+            ],
+        )
+
+        self.assertEqual(
+            [e["reason"] for e in page["unresolved_edits"]],
+            [ensemble.EDIT_BASE_CHANGED],
+        )
+
     def test_an_edit_on_no_block_is_unresolved(self):
         dots, mistral = self.disagree()
 
