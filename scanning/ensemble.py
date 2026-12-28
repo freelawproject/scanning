@@ -182,6 +182,7 @@ from django.db.models import Case, DateTimeField, F, Q, Value, When
 from django.utils import timezone
 
 from scanning import (
+    brackets,
     casebody,
     detections,
     markup,
@@ -4160,6 +4161,31 @@ def blocks_below(groups: list[dict], group: dict) -> list[int]:
     ]
 
 
+def _base_still_read(edit: dict, text: str) -> bool:
+    """Say whether the text a ``TEXT`` edit judged is the text read now.
+
+    The two are compared by the key of the vote. One other change is
+    read as none (#721): the engines' text lost a headnote bracket the
+    curator saw at the start of a line, because the glue deletes it
+    now, and the curator's own text holds no such bracket. The edit
+    was written against the same words, so it is applied and not left
+    to wait for a person. An edit whose text keeps the bracket waits:
+    applied as typed, it would write the bracket back.
+
+    :param edit: The entry of the ``TEXT`` edit.
+    :param text: The text the engines read now.
+    :returns: Whether the edit is applied.
+    :rtype: bool
+    """
+    key = compare_text(text)
+    if compare_text(edit["base_text"]) == key:
+        return True
+    without, deleted = brackets.strip_line_tokens(edit["base_text"])
+    if not deleted or brackets.strip_line_tokens(edit["text"])[1]:
+        return False
+    return compare_text(without) == key
+
+
 def _unresolved(edit: dict, reason: str) -> dict:
     """Return the entry of one edit the build did not apply.
 
@@ -4440,9 +4466,7 @@ def build_page(
             # The curator judged the text they saw. When the engines
             # now read other words, that judgement is of a text that is
             # not there, and the edit waits for a person.
-            if compare_text(written["base_text"]) != compare_text(
-                read_back["text"]
-            ):
+            if not _base_still_read(written, read_back["text"]):
                 unresolved.append(_unresolved(written, EDIT_BASE_CHANGED))
             else:
                 read_back = _human_read(read_back, written, group["engines"])
