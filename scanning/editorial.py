@@ -83,15 +83,36 @@ logger = logging.getLogger(__name__)
 #: three the engines write, or none, on either side of the ``s``.
 _EDITORS = r"editor[’'`]?s[’'`]?"
 
-#: A bracketed note, from its opening bracket, wherever that is.
-_BRACKETED = r"\[\s*" + _EDITORS + r"\s+note\b"
+#: A bracketed note, from its opening bracket, wherever that is, in
+#: any case and in the plural too.
+_BRACKETED = r"\[\s*" + _EDITORS + r"\s+notes?\b"
 
-#: A bare note (#722): at the start of a line, behind an asterisk or
-#: not, with a colon after the words. The heading is on one line, so
-#: only spaces and tabs are between its words. The asterisk and the
-#: space after it are one optional group: two runs of white space side
-#: by side would try every split of a long indent before giving up.
-_BARE = r"^[ \t]*(?P<bare>(?:\*[ \t]*)?" + _EDITORS + r"[ \t]+notes?[ \t]*:)"
+#: The words of a bare note, in the two spellings a publisher prints:
+#: capital initials or all capitals. With no bracket to filter on, the
+#: capitals are the filter, so a line of the court's own text that
+#: opens with "editor's note:" is not read.
+_BARE_WORDS = (
+    r"(?-i:Editor[’'`]?s[’'`]?[ \t]+Notes?|EDITOR[’'`]?S[’'`]?[ \t]+NOTES?)"
+)
+
+#: The asterisks of a reader's emphasis, with the space after them.
+#: They are one optional group wherever they stand: two runs of white
+#: space side by side would try every split of a long indent before
+#: giving up.
+_EMPHASIS = r"(?:\*{1,3}[ \t]*)?"
+
+#: A bare note (#722): at the start of a line, with a colon after the
+#: words. The heading is on one line, so only spaces and tabs are
+#: between its words. The reader's text is markdown, so the heading may
+#: be in italics or in bold, closed before the colon or after it.
+_BARE = (
+    r"^[ \t]*(?P<bare>"
+    + _EMPHASIS
+    + _BARE_WORDS
+    + r"[ \t]*"
+    + _EMPHASIS
+    + r":)"
+)
 
 #: An editor's note of either form. ``bare`` holds the words of the
 #: bare form, so the note starts there and not at the white space
@@ -135,7 +156,7 @@ def find_notes(text: str) -> list[tuple[int, int]]:
     :param text: One cell's text.
     :returns: ``[(start, end)]``; empty when the text holds no note. A
         bracketed note runs from the opening bracket to the closing one
-        included, a bare one from its first word (or its asterisk) to
+        included, a bare one from its first word (or its asterisks) to
         the end of its line, or to a bracketed note that opens on that
         line, which is a note of its own. Either stops
         :data:`MAX_NOTE_CHARS` past
