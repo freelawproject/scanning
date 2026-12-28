@@ -6533,6 +6533,78 @@ class TestTheRunOn(TestCase):
         self.assertEqual(self.marked(page), ["lic park, the court held."])
         self.assertNotIn("related", json.dumps(page))
 
+    def test_a_column_of_one_block_is_still_a_column(self):
+        """A page with one block in a column gets no column from the
+        placing, so the break is read off the boxes."""
+        tail = ("Zone was related to pub-", REDACTED)
+        head = ("lic park, the court held.",)
+        for name, units in (
+            (
+                "one block each side",
+                [
+                    column_block(0, "L", 100, 700, *tail),
+                    column_block(1, "R", 100, 700, *head),
+                ],
+            ),
+            (
+                "one block on the left",
+                [
+                    column_block(0, "L", 100, 700, *tail),
+                    column_block(1, "R", 100, 300, *head),
+                    column_block(2, "R", 320, 700, "The opinion begins."),
+                ],
+            ),
+            (
+                "one block on the right",
+                [
+                    column_block(0, "L", 100, 300, "The caption."),
+                    column_block(1, "L", 320, 700, *tail),
+                    column_block(2, "R", 100, 700, *head),
+                ],
+            ),
+        ):
+            with self.subTest(name):
+                (page,), count = self.run_ons(units)
+
+                self.assertEqual(count, 1)
+                self.assertEqual(self.marked(page), [head[0]])
+
+    def test_a_page_of_one_column_has_no_column_break(self):
+        """Two blocks one under the other are one column, whatever
+        their widths: the lower one starts under the foot of the upper."""
+        (page,), count = self.run_ons(
+            [
+                column_block(
+                    0, "L", 100, 300, "Zone was related to pub-", REDACTED
+                ),
+                column_block(1, "R", 320, 700, "lic park, the court held."),
+            ]
+        )
+
+        self.assertEqual(count, 0)
+        self.assertEqual(self.marked(page), [])
+
+    def test_the_last_block_of_a_column_page_meets_the_next_page(self):
+        """The page break is read from the foot of the right column,
+        not from the block lowest in the order of height."""
+        pages, count = self.run_ons(
+            [
+                column_block(0, "L", 100, 720, "The court held."),
+                column_block(
+                    1, "R", 100, 700, "Zone was related to pub-", REDACTED
+                ),
+            ],
+            [
+                column_block(0, "L", 100, 300, "lic park, the court held."),
+                column_block(1, "L", 320, 700, "The opinion goes on."),
+                column_block(2, "R", 100, 300, "It goes on here."),
+                column_block(3, "R", 320, 700, "And here."),
+            ],
+        )
+
+        self.assertEqual(count, 1)
+        self.assertEqual(self.marked(pages[1]), ["lic park, the court held."])
+
     def test_a_redacted_block_that_started_in_the_column_before(self):
         """The other direction: the box starts at the top of the right
         column, and the start of the block is in the text."""
