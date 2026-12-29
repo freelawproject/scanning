@@ -1049,7 +1049,7 @@ def _party_after_separator(paragraph: dict, rows: list[dict]) -> list[dict]:
     ("DESMOND" before a span over "C. PARKER"): two ``party`` spans
     are two parties.
 
-    :param paragraph: A paragraph before the first ``author``.
+    :param paragraph: A paragraph of the head matter.
     :param rows: Its spans in text order. They are not changed.
     :returns: The spans in text order, the same list when no rule applies.
     :rtype: list[dict]
@@ -1251,8 +1251,8 @@ def repair_spans(
 
     1. A word a span edge cuts goes whole to the longest span that
        touches it (:func:`_snap_to_words`), in every paragraph. The
-       bare words after a ``separator`` of a caption line are then a
-       ``party`` (:func:`_party_after_separator`, #679).
+       bare words after a ``separator`` of a head-matter line are then
+       a ``party`` (:func:`_party_after_separator`, #679).
     2. A head-matter line with one caption label gives it to its other
        spans (:func:`_one_caption_label`).
     3. The spans of one label that only :data:`_EDGE` separates are
@@ -1281,7 +1281,11 @@ def repair_spans(
         for index, rows in _spans_by_paragraph(body, spans).items()
     }
     by = {index: rows for index, rows in by.items() if rows}
-    for index in [i for i in by if i < _first_author(body, by)]:
+    # Only inside the head matter as it stands: a sentence of the
+    # opinion that opens with a case name ("STATE v. ROE is
+    # controlling.") must not become a caption line, which would carry
+    # the head matter down to it.
+    for index in [i for i in by if i < head_matter_end(body, by)]:
         by[index] = _party_after_separator(body[index], by[index])
     split = head_matter_end(body, by)
     for index, rows in by.items():

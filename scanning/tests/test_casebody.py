@@ -2292,6 +2292,41 @@ class TestThePartyAfterTheSeparator(TestCase):
             [c.text for c in root.findall(".//party")], ["STATE", "Q. ROE"]
         )
 
+    def test_a_sentence_of_the_opinion_that_opens_with_a_case_is_left(self):
+        """With no author line every paragraph is before the first
+        author, and the sentence must not carry the head matter down."""
+        body, spans = labeled(
+            [
+                "DOE v. ROE",
+                "Supreme Court of Example.",
+                "The motion is denied.",
+                "STATE v. ROE is controlling.",
+                "It is so ordered.",
+            ],
+            (0, "DOE", "party"),
+            (0, "v.", "separator"),
+            (0, "ROE", "party"),
+            (1, "Supreme Court of Example.", "court"),
+            (3, "STATE", "party"),
+            (3, "v.", "separator"),
+        )
+
+        new_body, new_spans = casebody.repair_spans(body, spans)
+
+        # The caption line is cut in three, so the opinion starts at 4
+        # and the sentence is paragraph 5.
+        self.assertEqual(
+            casebody.head_matter_end(
+                new_body, casebody._spans_by_paragraph(new_body, new_spans)
+            ),
+            4,
+        )
+        self.assertEqual(new_body[5]["text"], "STATE v. ROE is controlling.")
+        self.assertEqual(
+            [row["label"] for row in new_spans if row["paragraph"] == 5],
+            ["party", "separator"],
+        )
+
     def test_the_stored_spans_do_not_change(self):
         body, spans = labeled(
             ["STATE v. ROE 2025-0001"],
