@@ -2121,6 +2121,108 @@ class TestTheCaptionCut(TestCase):
         self.assertEqual(written.replace(" ", ""), text.replace(" ", ""))
 
 
+def labeled(paragraphs, *labels):
+    """Return the paragraphs and one span per ``(index, words, label)``.
+
+    The span is over the first place ``words`` stand in the paragraph.
+    """
+    return (
+        [para(text) for text in paragraphs],
+        [
+            span(index, paragraphs[index].index(words),
+                 paragraphs[index].index(words) + len(words), label)
+            for index, words, label in labels
+        ],
+    )  # fmt: skip
+
+
+class TestACaptionLineOfTwoElements(TestCase):
+    """A line several caption spans cover is a caption line (#679).
+
+    An entry with no author line ends its head matter after the last
+    caption line. A line that holds two elements has no span that
+    covers it whole, and the head matter ended at the "v." above it.
+    """
+
+    def test_the_head_matter_runs_past_the_separator(self):
+        body, spans = labeled(
+            [
+                "166 Ohio St.3d 1431 2022-Ohio-871",
+                "DOE",
+                "v.",
+                "ROE 2025-0001",
+                "Supreme Court of Example. March 18, 2022",
+                "The motion is denied.",
+            ],
+            (1, "DOE", "party"),
+            (2, "v.", "separator"),
+            (3, "ROE", "party"),
+            (3, "2025-0001", "docketnumber"),
+            (4, "Supreme Court of Example.", "court"),
+            (4, "March 18, 2022", "datefiled"),
+        )
+
+        _xml, root = build(doc(*body), *spans)
+
+        self.assertEqual(
+            [c.tag for c in head_of(root)],
+            ["p", "parties", "docketnumber", "court", "decisiondate"],
+        )
+        self.assertEqual(
+            [c.text for c in root.find("parties")], ["DOE", "v.", "ROE"]
+        )
+        self.assertEqual(
+            [c.text for c in root.find("opinion")], ["The motion is denied."]
+        )
+
+    def test_a_caption_of_such_lines_alone_is_head_matter(self):
+        """No line of it has a span that covers it whole."""
+        body, spans = labeled(
+            ["DOE v.", "ROE 2025-0001", "The motion is denied."],
+            (0, "DOE", "party"),
+            (0, "v.", "separator"),
+            (1, "ROE", "party"),
+            (1, "2025-0001", "docketnumber"),
+        )
+
+        _xml, root = build(doc(*body), *spans)
+
+        self.assertEqual(
+            [c.tag for c in head_of(root)], ["parties", "docketnumber"]
+        )
+        self.assertEqual(
+            [c.tag for c in root.find("parties")],
+            ["party", "separator", "party"],
+        )
+
+    def test_a_line_with_bare_words_does_not_carry_the_head_matter(self):
+        """A date and a court named in a sentence are no caption line.
+
+        The first line has no span, so the leading run of tagged
+        paragraphs is empty and the caption lines alone say where the
+        head matter ends.
+        """
+        body, spans = labeled(
+            [
+                "2022-Ohio-871",
+                "DOE v. ROE",
+                "The Example Court ruled on March 18, 2022 and we agree.",
+            ],
+            (1, "DOE", "party"),
+            (1, "v.", "separator"),
+            (1, "ROE", "party"),
+            (2, "Example Court", "court"),
+            (2, "March 18, 2022", "datefiled"),
+        )
+
+        _xml, root = build(doc(*body), *spans)
+
+        self.assertEqual(
+            [c.tag for c in head_of(root)], ["citation", "parties"]
+        )
+        self.assertEqual(len(root.findall("opinion/p")), 1)
+
+
 class TestTheHeadMatterHasNoBold(TestCase):
     """The engines read a caption in bold; a CAP head matter has none (#474)."""
 
