@@ -1050,7 +1050,7 @@ def _party_after_separator(paragraph: dict, rows: list[dict]) -> list[dict]:
     are two parties.
 
     :param paragraph: A paragraph before the first ``author``.
-    :param rows: Its spans in text order, copies the caller owns.
+    :param rows: Its spans in text order. They are not changed.
     :returns: The spans in text order, the same list when no rule applies.
     :rtype: list[dict]
     """
@@ -1065,10 +1065,13 @@ def _party_after_separator(paragraph: dict, rows: list[dict]) -> list[dict]:
     lead = text[: rows[0]["start"]]
     if lead.strip(_EDGE) and not _citations_alone(lead):
         return rows
+    # Copies: a later gap can still turn the line down, and the
+    # caller's spans must come back as they were.
+    work = [dict(row) for row in rows]
     out: list[dict] = []
     filled = False
-    ends = [*(row["start"] for row in rows[1:]), len(text)]
-    for at, (row, end) in enumerate(zip(rows, ends, strict=True)):
+    ends = [*(row["start"] for row in work[1:]), len(text)]
+    for at, (row, end) in enumerate(zip(work, ends, strict=True)):
         out.append(row)
         gap = text[row["end"] : end]
         if not gap.strip(_EDGE):
@@ -1081,7 +1084,7 @@ def _party_after_separator(paragraph: dict, rows: list[dict]) -> list[dict]:
             return rows
         start = row["end"] + len(gap) - len(gap.lstrip(_EDGE))
         stop = row["end"] + len(gap.rstrip())
-        following = rows[at + 1] if at + 1 < len(rows) else None
+        following = work[at + 1] if at + 1 < len(work) else None
         if (
             following is not None
             and following["label"] == "party"

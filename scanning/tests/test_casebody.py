@@ -2273,6 +2273,25 @@ class TestThePartyAfterTheSeparator(TestCase):
         )
         self.assertIsNone(root.find("parties"))
 
+    def test_a_line_turned_down_keeps_its_spans(self):
+        """The bare "Franklin" turns the line down, so the ``party``
+        before it does not take the bare "JOHN" either."""
+        root = self.entry(
+            [
+                "STATE v. JOHN Q. ROE 2025-0001 Franklin",
+                "Supreme Court of Example.",
+            ],
+            (0, "STATE", "party"),
+            (0, "v.", "separator"),
+            (0, "Q. ROE", "party"),
+            (0, "2025-0001", "docketnumber"),
+            (1, "Supreme Court of Example.", "court"),
+        )
+
+        self.assertEqual(
+            [c.text for c in root.findall(".//party")], ["STATE", "Q. ROE"]
+        )
+
     def test_the_stored_spans_do_not_change(self):
         body, spans = labeled(
             ["STATE v. ROE 2025-0001"],
