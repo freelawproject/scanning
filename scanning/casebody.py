@@ -598,8 +598,13 @@ def head_matter_end(body: list[dict], by: dict[int, list[dict]]) -> int:
     miss a line of the caption (a "Rehearing denied" line, an OCR
     fragment), so a paragraph with no span does not end it: it ends
     after the last paragraph before that author that a span of
-    :data:`HEAD_MATTER_LABELS` covers whole (:func:`_covers`), where
-    that is later than the leading run of tagged paragraphs. A per curiam opinion has no author line,
+    :data:`HEAD_MATTER_LABELS` covers whole (:func:`_covers`), or that
+    several of them cover between them (:func:`_is_caption_block`),
+    where that is later than the leading run of tagged paragraphs. The
+    second case is a line that holds two elements of the caption
+    ("LEE 2025-0576", "Supreme Court of Example. June 10, 2025"): no
+    span covers it whole, and without it the head matter of a short
+    entry ends at the "v." of its caption (#679). A per curiam opinion has no author line,
     and the first author span is its dissent's; its text holds none of
     those labels, so its head matter ends with the leading run.
 
@@ -618,12 +623,15 @@ def head_matter_end(body: list[dict], by: dict[int, list[dict]]) -> int:
         index
         for index in sorted(by)
         if index < author
-        and any(
-            span["label"] in HEAD_MATTER_LABELS
-            and _covers(
-                body[index].get("text") or "", span["start"], span["end"]
+        and (
+            any(
+                span["label"] in HEAD_MATTER_LABELS
+                and _covers(
+                    body[index].get("text") or "", span["start"], span["end"]
+                )
+                for span in by[index]
             )
-            for span in by[index]
+            or _is_caption_block(body[index], by[index])
         )
     ]
     return max(run, caption[-1] + 1) if caption else run
