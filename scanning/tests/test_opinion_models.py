@@ -22,6 +22,7 @@ from scanning.models import (
     DISMISSABLE_OPINION_CHECKS,
     STALE_OPINION_CHECKS,
     UNDISMISSABLE_OPINION_CHECKS,
+    ApplyRun,
     ExternalJob,
     JobEngine,
     JobStage,
@@ -88,6 +89,17 @@ class TestOpinionFields(TestCase):
         row.glue_revision = 3
         self.assertEqual(row.glue_prefix, "jobs/opinions/2094.1/r3/")
         self.assertNotIn(str(row.pk), row.glue_prefix.split("/")[2])
+
+    def test_the_volume_hash_names_the_first_page_and_its_run(self):
+        """The index is a page of one apply run, so the hash says which."""
+        scan = ScanFactory()
+        run = ApplyRun.objects.create(scan=scan, number=1)
+        row = OpinionFactory(scan=scan, start_page_index=14, apply_run=run)
+
+        self.assertEqual(row.volume_hash, f"#pdf=14&run={run.pk}")
+
+    def test_a_row_with_no_run_has_no_volume_hash(self):
+        self.assertEqual(OpinionFactory(apply_run=None).volume_hash, "")
 
     def test_the_ledger_fields_start_empty(self):
         row = OpinionFactory()

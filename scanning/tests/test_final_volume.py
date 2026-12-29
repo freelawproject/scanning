@@ -519,6 +519,7 @@ class TestStepTwoShowsTheCorrectedVolume(ScanningTestCase):
         html = response.content.decode()
         self.assertIn(reverse("serve_final_pdf", kwargs={"pk": scan.pk}), html)
         self.assertIn("finalSpace: true", html)
+        self.assertIn(f"finalRun: {apply.current_run(scan).pk},", html)
         self.assertIn("Showing the volume as uploaded", html)
 
     def test_a_volume_with_edits_says_what_changed(self):
@@ -543,6 +544,7 @@ class TestStepTwoShowsTheCorrectedVolume(ScanningTestCase):
         html = response.content.decode()
         self.assertIn(reverse("serve_scan_pdf", kwargs={"pk": scan.pk}), html)
         self.assertIn("finalSpace: false", html)
+        self.assertIn("finalRun: null,", html)
 
     def test_a_complete_but_unmeasured_run_keeps_the_review_one_copy(self):
         """A final PDF under boxes of the original's space is the one
@@ -556,6 +558,9 @@ class TestStepTwoShowsTheCorrectedVolume(ScanningTestCase):
         self.assertFalse(response.context["final_space"])
         html = response.content.decode()
         self.assertIn(reverse("serve_scan_pdf", kwargs={"pk": scan.pk}), html)
+        # A link that names a run does not jump here (#730): its index
+        # is a page of the corrected volume, which this page does not draw.
+        self.assertIn("finalRun: null,", html)
         self.assertIn("a2 is built", html)
         self.assertIn("being measured", html)
 
