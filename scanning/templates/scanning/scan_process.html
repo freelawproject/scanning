@@ -621,6 +621,10 @@ var SCAN_CONFIG = {
     // Step 2 shows the corrected volume of the standing apply run
     // (#269): the original load and the crops then address its pages.
     finalSpace: {{ final_space|yesno:'true,false' }},
+    // The run whose pages the viewer draws, null when it draws the
+    // volume as uploaded. A link that names a run in its hash jumps
+    // only when it is this one (jumpToHashTarget, #730).
+    finalRun: {% if final_space and final_run %}{{ final_run.pk }}{% else %}null{% endif %},
     // The read-only step 2 of #388. It is not pageEditsLocked, which
     // is false in an open page review: this says the whole page is a
     // preview, so the viewer offers no control of any kind.

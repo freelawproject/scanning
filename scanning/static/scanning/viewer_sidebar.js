@@ -747,12 +747,18 @@ function addMissingCaption(btn) {
 // (data-pdf-index), and ``box=x0,y0,x1,y1&w=<width>&h=<height>``, in
 // image pixels, flashes that box on the page. The card review opens
 // step 2 at the card's page this way, into one named tab per volume, so
-// a hash change in that tab jumps again.
+// a hash change in that tab jumps again. A link may name the apply run
+// its index belongs to (``run=<pk>``, the opinion review's link): the
+// jump is then made only when the viewer draws that run, since the
+// same index is another page in a newer run or in the volume as
+// uploaded. A hash with no run jumps as before.
 function jumpToHashTarget(attempt) {
     attempt = attempt || 0;
     var params = new URLSearchParams((location.hash || "").replace(/^#/, ""));
     var index = parseInt(params.get("pdf"), 10);
     if (isNaN(index)) return;
+    var run = params.get("run");
+    if (run !== null && run !== String(SCAN_CONFIG.finalRun)) return;
     var target = document.querySelector('.lazy-page[data-pdf-index="' + index + '"]');
     if (!target) {
         if (attempt < 75) {
