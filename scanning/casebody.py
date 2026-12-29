@@ -998,6 +998,102 @@ def _join_touching(
     return joined
 
 
+def _citations_alone(text: str) -> bool:
+    """Return whether a text is printed citations and nothing else.
+
+    One full case citation or several ("177 Ohio St.3d 1457
+    2025-Ohio-719"), with only :data:`_EDGE` around them. An empty text
+    is not one.
+
+    :param text: The text of a line, or of a part of one.
+    :rtype: bool
+    """
+    # Imported here for the reason given in :func:`full_citation`.
+    from eyecite import get_citations
+    from eyecite.models import FullCaseCitation
+
+    clean = re.sub(r"\s+", " ", text).strip(_EDGE)
+    found = get_citations(clean) if clean else []
+    if not found or not all(isinstance(c, FullCaseCitation) for c in found):
+        return False
+    at = 0
+    for citation in found:
+        start, end = citation.span()
+        if clean[at:start].strip(_EDGE):
+            return False
+        at = end
+    return not clean[at:].strip(_EDGE)
+
+
+def _party_after_separator(paragraph: dict, rows: list[dict]) -> list[dict]:
+    """Label the words the tagger left bare after a ``separator`` (#679).
+
+    On a one-line entry ("STATE v. WALKER 2025-0757") the model labels
+    the party before the "v." and the docket number, and leaves the
+    party after the "v." with no label. CourtListener names the case by
+    the ``party`` on each side of the ``separator`` and cannot take bare
+    text for one, so the case is named "State".
+
+    The bare words between a ``separator`` and the next span, or the
+    end of the paragraph, are a ``party`` when the line is a caption
+    line with them and without them is not:
+
+    - every span of the paragraph is one of :data:`HEAD_MATTER_LABELS`;
+    - the words hold a letter and no digit, so a docket number the
+      model also missed is never part of a name;
+    - nothing else of the paragraph is bare, but printed citations
+      before the first span (:func:`_citations_alone`), which the tagger
+      has no label for.
+
+    A ``party`` span that starts right after the words takes them
+    ("DESMOND" before a span over "C. PARKER"): two ``party`` spans
+    are two parties.
+
+    :param paragraph: A paragraph before the first ``author``.
+    :param rows: Its spans in text order, copies the caller owns.
+    :returns: The spans in text order, the same list when no rule applies.
+    :rtype: list[dict]
+    """
+    text = paragraph.get("text") or ""
+    if (
+        not rows
+        or paragraph.get("blockquote")
+        or paragraph.get("kind") in (markup.TABLE, markup.LIST_ITEM)
+        or any(row["label"] not in HEAD_MATTER_LABELS for row in rows)
+    ):
+        return rows
+    lead = text[: rows[0]["start"]]
+    if lead.strip(_EDGE) and not _citations_alone(lead):
+        return rows
+    out: list[dict] = []
+    filled = False
+    ends = [*(row["start"] for row in rows[1:]), len(text)]
+    for at, (row, end) in enumerate(zip(rows, ends, strict=True)):
+        out.append(row)
+        gap = text[row["end"] : end]
+        if not gap.strip(_EDGE):
+            continue
+        if (
+            row["label"] != "separator"
+            or not any(char.isalpha() for char in gap)
+            or any(char.isdigit() for char in gap)
+        ):
+            return rows
+        start = row["end"] + len(gap) - len(gap.lstrip(_EDGE))
+        stop = row["end"] + len(gap.rstrip())
+        following = rows[at + 1] if at + 1 < len(rows) else None
+        if (
+            following is not None
+            and following["label"] == "party"
+            and not gap[len(gap.rstrip()) :].strip()
+        ):
+            following["start"] = start
+        else:
+            out.append(dict(row, start=start, end=stop, label="party"))
+        filled = True
+    return out if filled else rows
+
+
 def _leading_citation(paragraph: dict, rows: list[dict]) -> int:
     """Return where a printed citation in front of the spans ends, or 0.
 
@@ -1151,7 +1247,9 @@ def repair_spans(
     caption elements. Four steps, in this order:
 
     1. A word a span edge cuts goes whole to the longest span that
-       touches it (:func:`_snap_to_words`), in every paragraph.
+       touches it (:func:`_snap_to_words`), in every paragraph. The
+       bare words after a ``separator`` of a caption line are then a
+       ``party`` (:func:`_party_after_separator`, #679).
     2. A head-matter line with one caption label gives it to its other
        spans (:func:`_one_caption_label`).
     3. The spans of one label that only :data:`_EDGE` separates are
@@ -1180,6 +1278,8 @@ def repair_spans(
         for index, rows in _spans_by_paragraph(body, spans).items()
     }
     by = {index: rows for index, rows in by.items() if rows}
+    for index in [i for i in by if i < _first_author(body, by)]:
+        by[index] = _party_after_separator(body[index], by[index])
     split = head_matter_end(body, by)
     for index, rows in by.items():
         relabeled = _one_caption_label(rows) if index < split else set()
