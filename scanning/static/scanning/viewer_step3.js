@@ -3181,6 +3181,34 @@
             .catch(function () { /* the finding count stays */ });
     }
 
+    /**
+     * Send "Open the volume" to the page in view.
+     *
+     * The link is written with the opinion's first page in its hash.
+     * At the click the hash is moved to the first page still showing
+     * in the pages column: page ``n`` of the opinion is page
+     * ``start + n`` of the volume, in the space of the apply run the
+     * link names. A row with no run keeps its plain link.
+     */
+    function bindVolumeLink() {
+        var link = document.getElementById('open-volume');
+        if (!link || !pagesColumn || !link.dataset.applyRun) { return; }
+        var start = parseInt(link.dataset.startIndex, 10);
+        link.addEventListener('click', function () {
+            var top = pagesColumn.getBoundingClientRect().top;
+            var pages = pagesColumn.querySelectorAll('.opinion-page');
+            var inView = 0;
+            for (var i = 0; i < pages.length; i++) {
+                if (pages[i].getBoundingClientRect().bottom > top + 1) {
+                    inView = parseInt(pages[i].dataset.pageIndex, 10);
+                    break;
+                }
+            }
+            link.hash = '#pdf=' + (start + inView) +
+                '&run=' + link.dataset.applyRun;
+        });
+    }
+
     document.addEventListener('DOMContentLoaded', function () {
         root = document.getElementById('opinion-review');
         if (!root) { return; }
@@ -3193,6 +3221,7 @@
         bindZoom();
         bindQuiet();
         bindHelp();
+        bindVolumeLink();
         if (pagesColumn) {
             pdfjsLib.GlobalWorkerOptions.workerSrc =
                 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/' +
