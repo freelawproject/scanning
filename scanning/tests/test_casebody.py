@@ -1979,6 +1979,27 @@ class TestTheNumberOfADefendant(TestCase):
             [("party", "STATE"), ("separator", "v."), ("party", "(1)")],
         )
 
+    def test_a_number_that_ends_its_paragraph_is_no_party(self):
+        """The party it numbers starts the next paragraph, and a span
+        cannot run over two."""
+        approved_doc, spans = with_opinion(
+            para("STATE of Example v. (1)"),
+            para("John ROE, Defendant."),
+            spans=[
+                span(0, 0, 16, "party"),
+                span(0, 17, 19, "separator"),
+                span(0, 20, 23, "party"),
+                span(1, 0, 20, "party"),
+            ],
+        )
+
+        _xml, root = build(approved_doc, *spans)
+
+        self.assertEqual(
+            [party.text for party in root.iter("party")],
+            ["STATE of Example", "John ROE, Defendant."],
+        )
+
     def test_the_stored_spans_do_not_change(self):
         approved_doc, spans = caption(
             "STATE v. (1) John ROE",

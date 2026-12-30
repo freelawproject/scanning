@@ -959,7 +959,9 @@ _VERSUS = re.compile(r"(?:v|vs|versus)\Z")
 _VERSUS_WORD = re.compile(r"(?:vs|versus)\Z", re.IGNORECASE)
 
 
-def _number_parties(text: str, rows: list[dict]) -> list[dict]:
+def _number_parties(
+    text: str, rows: list[dict], party_next: bool = False
+) -> list[dict]:
     """Give the number of a defendant to the party it numbers (#734).
 
     A caption can number its defendants ("v. (1) John ROE, (2) Jane
@@ -975,11 +977,28 @@ def _number_parties(text: str, rows: list[dict]) -> list[dict]:
     is the next party's and never a part of this one's name ("John DOE
     (2)").
 
+    A number alone that ends its paragraph, with the party it numbers
+    at the start of the next one (``party_next``), loses its span: a
+    span cannot run over two paragraphs, and the number with no tag is
+    no party.
+
     :param text: The text of a head-matter paragraph.
     :param rows: Its spans in text order, copies the caller owns.
+    :param party_next: Whether the next paragraph is of the head matter
+        and starts with a ``party`` span.
     :returns: The spans in text order.
     :rtype: list[dict]
     """
+    if (
+        party_next
+        and rows
+        and rows[-1]["label"] == "party"
+        and not text[rows[-1]["end"] :].strip(_EDGE)
+        and _PARTY_NUMBER.fullmatch(
+            text[rows[-1]["start"] : rows[-1]["end"]].strip(_EDGE)
+        )
+    ):
+        rows = rows[:-1]
     out: list[dict] = []
     for at, row in enumerate(rows):
         following = rows[at + 1] if at + 1 < len(rows) else None
@@ -1295,7 +1314,15 @@ def repair_spans(
         relabeled = set()
         if index < split:
             relabeled = _one_caption_label(rows) | names
-            rows = _number_parties(text, rows)
+            after = by.get(index + 1) if index + 1 < split else None
+            party_next = bool(
+                after
+                and after[0]["label"] == "party"
+                and not (body[index + 1].get("text") or "")[
+                    : after[0]["start"]
+                ].strip(_EDGE)
+            )
+            rows = _number_parties(text, rows, party_next)
         by[index] = _join_touching(text, rows, relabeled)
     split = head_matter_end(body, by)
     new_body: list[dict] = []
