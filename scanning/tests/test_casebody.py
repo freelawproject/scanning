@@ -1907,6 +1907,93 @@ def caption(text, *labels):
     return with_opinion(para(text), spans=spans)
 
 
+class TestTheNumberOfADefendant(TestCase):
+    """The number of a defendant goes to the party it numbers (#734)."""
+
+    def parties(self, text, *labels):
+        approved_doc, spans = caption(text, *labels)
+        _xml, root = build(approved_doc, *spans)
+        return [(c.tag, c.text) for c in root.find("parties")]
+
+    def test_a_number_alone_joins_the_party_after_it(self):
+        self.assertEqual(
+            self.parties(
+                "STATE of Example, v. (1) John ROE, Defendant.",
+                ("STATE of Example,", "party"),
+                ("v.", "separator"),
+                ("(1)", "party"),
+                ("John ROE, Defendant.", "party"),
+            ),
+            [
+                ("party", "STATE of Example,"),
+                ("separator", "v."),
+                ("party", "(1) John ROE, Defendant."),
+            ],
+        )
+
+    def test_a_number_at_the_end_of_a_numbered_party_goes_to_the_next(self):
+        self.assertEqual(
+            self.parties(
+                "STATE of Example v. (1) John ROE, (2) Jane Doe",
+                ("STATE of Example", "party"),
+                ("v.", "separator"),
+                ("(1)", "party"),
+                ("John ROE, (2)", "party"),
+                ("Jane Doe", "party"),
+            ),
+            [
+                ("party", "STATE of Example"),
+                ("separator", "v."),
+                ("party", "(1) John ROE,"),
+                ("party", "(2) Jane Doe"),
+            ],
+        )
+
+    def test_a_number_that_ends_a_name_stays_in_it(self):
+        """No number opens "John DOE (2)", so its number is its own."""
+        self.assertEqual(
+            self.parties(
+                "STATE v. John DOE (2); Jane ROE",
+                ("STATE", "party"),
+                ("v.", "separator"),
+                ("John DOE (2)", "party"),
+                ("Jane ROE", "party"),
+            ),
+            [
+                ("party", "STATE"),
+                ("separator", "v."),
+                ("party", "John DOE (2);"),
+                ("party", "Jane ROE"),
+            ],
+        )
+
+    def test_a_number_before_another_label_is_left(self):
+        self.assertEqual(
+            self.parties(
+                "STATE v. (1) No. 25-0001",
+                ("STATE", "party"),
+                ("v.", "separator"),
+                ("(1)", "party"),
+                ("No. 25-0001", "docketnumber"),
+            ),
+            [("party", "STATE"), ("separator", "v."), ("party", "(1)")],
+        )
+
+    def test_the_stored_spans_do_not_change(self):
+        approved_doc, spans = caption(
+            "STATE v. (1) John ROE",
+            ("STATE", "party"),
+            ("v.", "separator"),
+            ("(1)", "party"),
+            ("John ROE", "party"),
+        )
+        before = [dict(row) for row in spans]
+
+        casebody.repair_spans(approved_doc["body"], spans)
+
+        self.assertEqual(spans, before)
+
+
 class TestAPartOfANameReadAsASeparator(TestCase):
     """A separator before the caption's own "v." is a part of a name
     (#734)."""
