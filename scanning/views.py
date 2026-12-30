@@ -246,8 +246,8 @@ def _switch(
 def _filtered_opinions(request: HttpRequest):
     """Return the opinions of the list's filters, and the filters.
 
-    The four filters of ``/opinions/`` (scan, reporter, status, volume)
-    and the ``blocking``, ``non_blocking``, ``pictures``,
+    The five filters of ``/opinions/`` (scan, reporter, status, volume,
+    printed page) and the ``blocking``, ``non_blocking``, ``pictures``,
     ``no_pictures``, ``tagged`` and ``untagged`` switches,
     in the list's order or in the order of ``sort``
     (:func:`_by_open_cards`), for the list and for the blocking review,
@@ -257,7 +257,7 @@ def _filtered_opinions(request: HttpRequest):
 
     :param request: The current HTTP request.
     :returns: ``(queryset, {"scan", "reporter", "status", "volume",
-        "opinion", "blocking", "non_blocking", "pictures", "no_pictures",
+        "opinion", "printed_page", "blocking", "non_blocking", "pictures", "no_pictures",
         "tagged", "untagged", "sort"})``,
         the current values as the form shows them.
     """
@@ -295,6 +295,22 @@ def _filtered_opinions(request: HttpRequest):
         opinions_qs = opinions_qs.filter(pk=opinion_filter)
     else:
         opinion_filter = ""
+    # The opinions that print a page (#687): the ones whose printed
+    # range holds the number, so the page a person reads finds the
+    # opinion that started before it. ``page`` is the pagination's, so
+    # the filter is ``printed_page``. Inside a scan the unique key
+    # (scan, first page, index) serves the range; with no volume named
+    # the count reads the table once, as the ``tagged`` switch does.
+    page_filter = request.GET.get("printed_page")
+    if page_filter:
+        if _whole_number(page_filter) is not None:
+            opinions_qs = opinions_qs.filter(
+                first_printed_page__lte=page_filter,
+                last_printed_page__gte=page_filter,
+            )
+        else:
+            messages.error(request, "Page must be a number.")
+            page_filter = ""
     blocking_only, non_blocking_only = _switch(
         request, "blocking", "non_blocking"
     )
@@ -362,6 +378,7 @@ def _filtered_opinions(request: HttpRequest):
         "status": status_filter or "",
         "volume": volume_filter or "",
         "opinion": opinion_filter,
+        "printed_page": page_filter or "",
         "blocking": blocking_only,
         "non_blocking": non_blocking_only,
         "pictures": pictures_only,
@@ -580,6 +597,7 @@ def opinion_list(request: HttpRequest) -> HttpResponse:
             "current_reporter": current["reporter"],
             "current_status": current["status"],
             "current_volume": current["volume"],
+            "current_printed_page": current["printed_page"],
             "current_blocking": current["blocking"],
             "current_non_blocking": current["non_blocking"],
             "current_pictures": current["pictures"],
