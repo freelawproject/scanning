@@ -1893,6 +1893,154 @@ class TestTheJoins(TestCase):
         self.assertEqual(len(body), 1)
 
 
+def caption(text, *labels):
+    """Return a one-line caption with an opinion after it, and its spans.
+
+    Each span is ``(words, label)``, over the first place the words
+    stand after the span before it.
+    """
+    spans, at = [], 0
+    for words, label in labels:
+        start = text.index(words, at)
+        at = start + len(words)
+        spans.append(span(0, start, at, label))
+    return with_opinion(para(text), spans=spans)
+
+
+class TestAPartOfANameReadAsASeparator(TestCase):
+    """A separator before the caption's own "v." is a part of a name
+    (#734)."""
+
+    def parties(self, text, *labels):
+        approved_doc, spans = caption(text, *labels)
+        _xml, root = build(approved_doc, *spans)
+        return [(c.tag, c.text) for c in root.find("parties")]
+
+    def test_the_fifth_of_a_name_is_in_its_party(self):
+        self.assertEqual(
+            self.parties(
+                "John J. ROE, V, Appellant v. STATE of Example, Appellee",
+                ("John J. ROE,", "party"),
+                ("V,", "separator"),
+                ("Appellant", "party"),
+                ("v.", "separator"),
+                ("STATE of Example, Appellee", "party"),
+            ),
+            [
+                ("party", "John J. ROE, V, Appellant"),
+                ("separator", "v."),
+                ("party", "STATE of Example, Appellee"),
+            ],
+        )
+
+    def test_an_initial_is_in_its_party(self):
+        self.assertEqual(
+            self.parties(
+                "JANE V., Plaintiff, v. John DOE, Defendant.",
+                ("JANE", "party"),
+                ("V.,", "separator"),
+                ("Plaintiff,", "party"),
+                ("v.", "separator"),
+                ("John DOE, Defendant.", "party"),
+            ),
+            [
+                ("party", "JANE V., Plaintiff,"),
+                ("separator", "v."),
+                ("party", "John DOE, Defendant."),
+            ],
+        )
+
+    def test_a_last_name_is_in_its_party(self):
+        self.assertEqual(
+            self.parties(
+                "Kham VONGPHAKDY, Petitioner, v. STATE.",
+                ("Kham", "party"),
+                ("VONGPHAKDY,", "separator"),
+                ("Petitioner,", "party"),
+                ("v.", "separator"),
+                ("STATE.", "party"),
+            ),
+            [
+                ("party", "Kham VONGPHAKDY, Petitioner,"),
+                ("separator", "v."),
+                ("party", "STATE."),
+            ],
+        )
+
+    def test_the_only_separator_of_a_caption_is_left(self):
+        """Initials with no "v." after them: nothing says they are no
+        separator."""
+        self.assertEqual(
+            [
+                tag
+                for tag, _text in self.parties(
+                    "IN RE: B.M., V.C., Children.",
+                    ("IN RE: B.M.,", "party"),
+                    ("V.C.,", "separator"),
+                    ("Children.", "party"),
+                )
+            ],
+            ["party", "separator", "party"],
+        )
+
+    def test_a_caption_in_capitals_keeps_its_separator(self):
+        self.assertEqual(
+            [
+                tag
+                for tag, _text in self.parties(
+                    "STATE OF EXAMPLE VS. JOHN ROE",
+                    ("STATE OF EXAMPLE", "party"),
+                    ("VS.", "separator"),
+                    ("JOHN ROE", "party"),
+                )
+            ],
+            ["party", "separator", "party"],
+        )
+
+    def test_two_cases_of_one_caption_keep_their_separators(self):
+        self.assertEqual(
+            [
+                tag
+                for tag, _text in self.parties(
+                    "Jane ROE v. STATE; John DOE v. STATE",
+                    ("Jane ROE", "party"),
+                    ("v.", "separator"),
+                    ("STATE;", "party"),
+                    ("John DOE", "party"),
+                    ("v.", "separator"),
+                    ("STATE", "party"),
+                )
+            ],
+            ["party", "separator", "party", "party", "separator", "party"],
+        )
+
+    def test_a_name_on_lines_of_its_own_is_relabeled(self):
+        """The caption's own "v." can be in a later paragraph."""
+        approved_doc, spans = with_opinion(
+            para("John J. ROE, V, Appellant"),
+            para("v."),
+            para("STATE of Example"),
+            spans=[
+                span(0, 0, 12, "party"),
+                span(0, 13, 15, "separator"),
+                span(0, 16, 25, "party"),
+                span(1, 0, 2, "separator"),
+                span(2, 0, 16, "party"),
+            ],
+        )
+
+        _xml, root = build(approved_doc, *spans)
+
+        self.assertEqual(
+            [(c.tag, c.text) for c in root.find("parties")],
+            [
+                ("party", "John J. ROE, V, Appellant"),
+                ("separator", "v."),
+                ("party", "STATE of Example"),
+            ],
+        )
+
+
 class TestTheCaptionCut(TestCase):
     """Caption spans that cover a paragraph cut it (#474)."""
 
