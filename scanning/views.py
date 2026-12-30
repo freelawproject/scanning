@@ -689,11 +689,17 @@ def opinion_blocking_review(
         if key in ("scan", "reporter", "volume") and value
     }
     # The walk's own pages keep the opinion of the review page's
-    # button; the list the walk goes back to is the volume's whole.
+    # button and the printed page of its address (#687), the two
+    # filters that narrowed this walk; the list the walk goes back to
+    # is the volume's whole.
     query = urlencode(
         {
             **list_query,
-            **({"opinion": current["opinion"]} if current["opinion"] else {}),
+            **{
+                key: current[key]
+                for key in ("opinion", "printed_page")
+                if current[key]
+            },
         }
     )
     return render(
