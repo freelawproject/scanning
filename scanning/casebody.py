@@ -53,7 +53,9 @@ its page number and its footnote mark. The run is head matter whatever
 ``\\n`` where a line or a column ended, and a word cut there. The XML
 writes the characters of ``markup.projected_characters``, the rule of
 the tagger's input, so a word is joined and a paragraph reads as one
-line, and every span and every mark moves through the same map.
+line, and every span and every mark moves through the same map. A
+caption's line ends are spaces by then, so the head matter joins its
+broken words by the text of the opinion (:func:`line_end_joins`, #682).
 
 The review page computes the document at each request, and the export
 for CourtListener (``final_xml``, #408) stores the same build. Pure
@@ -71,6 +73,7 @@ import html as _html
 import re
 import xml.etree.ElementTree as ET
 from bisect import bisect_left
+from collections import Counter
 from dataclasses import dataclass, field
 
 from scanning import markup
@@ -400,11 +403,129 @@ def _page_number(printed: str) -> str:
     )
 
 
+# ── A word a line end broke inside a caption (#682) ─────────────────
+#: A hyphen at a line end the ensemble folded to a space: letters, the
+#: hyphen, spaces, letters. The engines keep the line ends of a
+#: centred caption, ``ensemble.plain`` folds every one to a space, and
+#: no ``\n`` is left for ``markup.projected_characters`` to read.
+_LINE_END_GAP = re.compile(r"([^\W\d_]+)-( +)([^\W\d_]+)")
+
+#: A word of the text, and a compound of words with hyphens.
+_VOCABULARY_WORD = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
+
+#: What follows a hyphen that hangs on purpose (``pre- and
+#: post-judgment``): the gap is the print's own, and it stays.
+_SUSPENDED = frozenset({"and", "or", "nor", "to", "through", "but"})
+
+#: The words of a party's role, which a caption joins with a hyphen
+#: (``Defendant-Appellant``, ``Cross-Appellee``). A one-page order
+#: names its parties once, so its text is no proof of them.
+ROLE_WORDS = frozenset({
+    "plaintiff", "plaintiffs", "defendant", "defendants", "appellant",
+    "appellants", "appellee", "appellees", "petitioner", "petitioners",
+    "respondent", "respondents", "cross", "counter", "counterclaim",
+    "counterclaimant", "counterclaimants", "third", "party", "claimant",
+    "claimants", "intervenor", "intervenors", "relator", "relators",
+    "movant", "movants", "garnishee", "garnishor", "debtor", "debtors",
+    "creditor", "creditors", "objector", "objectors",
+})  # fmt: skip
+
+
+def vocabulary(approved: dict) -> Counter:
+    """Count the words and the hyphen compounds of an approved text.
+
+    The proof :func:`line_end_joins` reads: lowercase, the body and the
+    footnotes. A compound counts whole and as its parts
+    (``valarezo-tirado``, ``valarezo``, ``tirado``). The two halves of
+    a word a line end broke count for nothing, so a broken word is no
+    proof of itself, however often the caption breaks it.
+
+    :param approved: The approved object.
+    :returns: ``{word or compound: times written}``.
+    :rtype: Counter
+    """
+    paragraphs = [
+        *(approved.get("body") or []),
+        *(
+            paragraph
+            for note in approved.get("footnotes") or []
+            for paragraph in note.get("paragraphs") or []
+        ),
+    ]
+    counts: Counter = Counter()
+    for paragraph in paragraphs:
+        text = _LINE_END_GAP.sub(" ", (paragraph.get("text") or "").lower())
+        for match in _VOCABULARY_WORD.finditer(text):
+            word = match.group()
+            counts[word] += 1
+            if "-" in word:
+                counts.update(word.split("-"))
+    return counts
+
+
+def line_end_joins(
+    text: str, words: Counter, edges: frozenset[int] = frozenset()
+) -> frozenset[int]:
+    """Return the characters to drop where a line end broke a caption.
+
+    ``PRO- TECTION`` is ``PROTECTION`` and ``POST- PRISON`` is
+    ``POST-PRISON``: the space always goes, and the hyphen goes when
+    the two halves are one word. The text of the opinion is the proof,
+    because a caption's words come back in it:
+
+    1. the joined word is written elsewhere more often than the
+       compound, or is one of :data:`ROLE_WORDS`: one word, the hyphen
+       goes;
+    2. the compound is written elsewhere, or both halves are words of
+       their own (in the text, or of :data:`ROLE_WORDS`): a compound,
+       the hyphen stays;
+    3. with no proof, a half that goes on in lowercase is the rest of a
+       broken word (``Respon- dents``), unless the first half is a
+       prefix of ``markup.KEEP_HYPHEN``, the rule of a line end in the
+       body; a half that starts with a capital keeps the hyphen
+       (``Parent- Child``, and ``VALAREZO- TIRADO``: a name is never
+       closed up on a guess).
+
+    A hyphen that hangs on purpose (:data:`_SUSPENDED`, unless the
+    joined word is proved: ``May- or``) and a gap a span edge falls in
+    are left as they are.
+
+    :param text: The paragraph's text.
+    :param words: :func:`vocabulary` of the opinion.
+    :param edges: The offsets where a span starts or ends.
+    :returns: The offsets of ``text`` the XML leaves out.
+    :rtype: frozenset[int]
+    """
+    dropped: set[int] = set()
+    for match in _LINE_END_GAP.finditer(text):
+        head, tail = match.group(1).lower(), match.group(3).lower()
+        hyphen = match.end(1)
+        if any(hyphen < edge <= match.start(3) for edge in edges):
+            continue
+        joined, compound = words[head + tail], words[f"{head}-{tail}"]
+        if tail in _SUSPENDED and not joined and head + tail not in ROLE_WORDS:
+            continue
+        both = all(words[half] or half in ROLE_WORDS for half in (head, tail))
+        if joined > compound or head + tail in ROLE_WORDS:
+            one_word = True
+        elif compound or both:
+            one_word = False
+        else:
+            one_word = (
+                match.group(3)[0].islower() and head not in markup.KEEP_HYPHEN
+            )
+        if one_word:
+            dropped.add(hyphen)
+        dropped.update(range(match.start(2), match.end(2)))
+    return frozenset(dropped)
+
+
 def _paragraph(
     paragraph: dict,
     spans: list[dict],
     labels: frozenset[str],
     breaks: dict[int, str],
+    words: Counter | None = None,
 ) -> tuple[str, str]:
     """Write one paragraph of the approved text.
 
@@ -413,6 +534,8 @@ def _paragraph(
     :param labels: The footnote labels, for :data:`FOOTNOTE_MARK`.
     :param breaks: ``{offset in text: printed number}`` of the pages
         that start in it.
+    :param words: :func:`vocabulary` for a head-matter paragraph, whose
+        words broken at a line end are joined (#682); None elsewhere.
     :returns: The element, and its inner XML.
     :rtype: tuple[str, str]
     """
@@ -441,10 +564,22 @@ def _paragraph(
     )
     # The characters of the tagger's input, less the line end before an
     # item, which the projection writes as a block edge.
+    joins = (
+        line_end_joins(
+            source,
+            words,
+            frozenset(
+                edge for span in spans for edge in (span["start"], span["end"])
+            ),
+        )
+        if words is not None
+        else frozenset()
+    )
     kept = [
         (position, char)
         for position, char in markup.projected_characters(source, items)
         if not (position + 1 in items and source[position] == "\n")
+        and position not in joins
     ]
     text = "".join(char for _, char in kept)
     sources = [position for position, _ in kept]
@@ -1643,6 +1778,8 @@ def build(
             breaks[entry["offset"]] = printed.get(entry["page_in_opinion"])
         return {offset: value for offset, value in breaks.items() if value}
 
+    # The caption alone: a line end in the opinion is the body's rule.
+    words = vocabulary(approved)
     blocks: list[tuple[str, str]] = []
     last_page = None
     for index, paragraph in enumerate(body):
@@ -1656,6 +1793,7 @@ def build(
                 by.get(index, []),
                 labels,
                 breaks_of(paragraph, last_page),
+                words if index < split else None,
             )
         blocks.append((name, inner))
         pages = paragraph.get("pages") or []
