@@ -2101,6 +2101,45 @@ class TestAPartOfANameReadAsASeparator(TestCase):
             ["party", "separator", "party", "party", "separator", "party"],
         )
 
+    def test_a_case_in_capitals_before_another_keeps_its_separator(self):
+        """Two parties between the separators are the end of one case
+        and the start of the next."""
+        approved_doc, spans = with_opinion(
+            para("STATE V. ROE"),
+            para("Jane DOE v. COUNTY"),
+            spans=[
+                span(0, 0, 5, "party"),
+                span(0, 6, 8, "separator"),
+                span(0, 9, 12, "party"),
+                span(1, 0, 8, "party"),
+                span(1, 9, 11, "separator"),
+                span(1, 12, 18, "party"),
+            ],
+        )
+
+        _xml, root = build(approved_doc, *spans)
+
+        self.assertEqual(
+            [c.tag for c in root.find("parties")],
+            ["party", "separator", "party", "party", "separator", "party"],
+        )
+
+    def test_a_vs_in_capitals_is_never_a_part_of_a_name(self):
+        self.assertEqual(
+            [
+                tag
+                for tag, _text in self.parties(
+                    "STATE VS. ROE v. COUNTY",
+                    ("STATE", "party"),
+                    ("VS.", "separator"),
+                    ("ROE", "party"),
+                    ("v.", "separator"),
+                    ("COUNTY", "party"),
+                )
+            ],
+            ["party", "separator", "party", "separator", "party"],
+        )
+
     def test_a_name_on_lines_of_its_own_is_relabeled(self):
         """The caption's own "v." can be in a later paragraph."""
         approved_doc, spans = with_opinion(

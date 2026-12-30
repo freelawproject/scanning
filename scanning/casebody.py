@@ -953,8 +953,10 @@ def _one_caption_label(rows: list[dict]) -> set[int]:
 
 #: The number of a defendant, as a caption prints it: "(1)".
 _PARTY_NUMBER = re.compile(r"\(\d+\)")
-#: The words of a separator: "v.", "vs.", "versus", in lower case.
+#: The words of a caption's own separator, in lower case.
 _VERSUS = re.compile(r"(?:v|vs|versus)\Z")
+#: Words that are a separator in any case, and never a part of a name.
+_VERSUS_WORD = re.compile(r"(?:vs|versus)\Z", re.IGNORECASE)
 
 
 def _number_parties(text: str, rows: list[dict]) -> list[dict]:
@@ -1019,11 +1021,18 @@ def _name_separators(
     VONGPHAKDY, Petitioner"). The party is then cut there, and
     CourtListener takes the role after it for the second party (#734).
 
-    A ``separator`` span of the head matter whose words are not a "v.",
-    a "vs." or a "versus" in lower case is a ``party`` when a
-    ``separator`` span with those words comes after it: a caption
-    prints its own separator in lower case, and one way. A caption with
-    no such separator after it is left as it is.
+    A ``separator`` span of the head matter is a ``party`` when:
+
+    - its words are not a "v." in lower case, nor a "vs." or a
+      "versus" in any case, which are never a part of a name;
+    - the next ``separator`` span is a "v.", a "vs." or a "versus" in
+      lower case, the caption's own;
+    - at most one span stands between the two, a ``party``: the role
+      of the name ("Appellant"). Two parties between them are the end
+      of one case and the start of the next ("STATE V. ROE" and "Jane
+      DOE v. COUNTY"), and both separators are real.
+
+    A caption with no such separator after it is left as it is.
 
     :param body: The body paragraphs.
     :param by: The spans of each paragraph, changed in place.
@@ -1032,20 +1041,26 @@ def _name_separators(
         :func:`_join_touching` joins to the ``party`` beside it.
     :rtype: set[int]
     """
-    separators: list[tuple[dict, bool]] = []
+    relabeled: set[int] = set()
+    # The separator that can be a part of a name, and the labels of the
+    # spans after it.
+    doubt: dict | None = None
+    between: list[str] = []
     for index in sorted(by):
         if index >= split:
             break
         text = body[index].get("text") or ""
         for row in by[index]:
-            if row["label"] == "separator":
-                words = text[row["start"] : row["end"]].strip(_EDGE)
-                separators.append((row, bool(_VERSUS.match(words))))
-    relabeled: set[int] = set()
-    for at, (row, versus) in enumerate(separators):
-        if not versus and any(later for _, later in separators[at + 1 :]):
-            row["label"] = "party"
-            relabeled.add(id(row))
+            if row["label"] != "separator":
+                between.append(row["label"])
+                continue
+            words = text[row["start"] : row["end"]].strip(_EDGE)
+            own = bool(_VERSUS.match(words))
+            if own and doubt is not None and between in ([], ["party"]):
+                doubt["label"] = "party"
+                relabeled.add(id(doubt))
+            doubt = None if own or _VERSUS_WORD.match(words) else row
+            between = []
     return relabeled
 
 
