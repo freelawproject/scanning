@@ -951,6 +951,51 @@ def _one_caption_label(rows: list[dict]) -> set[int]:
     return relabeled
 
 
+#: The words of a separator: "v.", "vs.", "versus", in lower case.
+_VERSUS = re.compile(r"(?:v|vs|versus)\Z")
+
+
+def _name_separators(
+    body: list[dict], by: dict[int, list[dict]], split: int
+) -> set[int]:
+    """Relabel a part of a party's name the tagger read as a separator.
+
+    The tagger gives the ``separator`` label to a part of a name that
+    reads like one: the "V" of "John J. ROE, V, Appellant" (the fifth),
+    the initial of "JANE V., Plaintiff", a last name ("Kham
+    VONGPHAKDY, Petitioner"). The party is then cut there, and
+    CourtListener takes the role after it for the second party (#734).
+
+    A ``separator`` span of the head matter whose words are not a "v.",
+    a "vs." or a "versus" in lower case is a ``party`` when a
+    ``separator`` span with those words comes after it: a caption
+    prints its own separator in lower case, and one way. A caption with
+    no such separator after it is left as it is.
+
+    :param body: The body paragraphs.
+    :param by: The spans of each paragraph, changed in place.
+    :param split: :func:`head_matter_end`.
+    :returns: The ``id`` of every span it relabeled, which
+        :func:`_join_touching` joins to the ``party`` beside it.
+    :rtype: set[int]
+    """
+    separators: list[tuple[dict, bool]] = []
+    for index in sorted(by):
+        if index >= split:
+            break
+        text = body[index].get("text") or ""
+        for row in by[index]:
+            if row["label"] == "separator":
+                words = text[row["start"] : row["end"]].strip(_EDGE)
+                separators.append((row, bool(_VERSUS.match(words))))
+    relabeled: set[int] = set()
+    for at, (row, versus) in enumerate(separators):
+        if not versus and any(later for _, later in separators[at + 1 :]):
+            row["label"] = "party"
+            relabeled.add(id(row))
+    return relabeled
+
+
 def _join_touching(
     text: str, rows: list[dict], relabeled: set[int] = frozenset()
 ) -> list[dict]:
@@ -1145,7 +1190,8 @@ def repair_spans(
     1. A word a span edge cuts goes whole to the longest span that
        touches it (:func:`_snap_to_words`), in every paragraph.
     2. A head-matter line with one caption label gives it to its other
-       spans (:func:`_one_caption_label`).
+       spans (:func:`_one_caption_label`). A part of a name read as a
+       ``separator`` is a ``party`` (:func:`_name_separators`, #734).
     3. The spans of one label that only :data:`_EDGE` separates are
        one (:func:`_join_touching`), in every paragraph.
     4. A head-matter paragraph that caption spans cover is one
@@ -1173,11 +1219,13 @@ def repair_spans(
     }
     by = {index: rows for index, rows in by.items() if rows}
     split = head_matter_end(body, by)
+    names = _name_separators(body, by, split)
     for index, rows in by.items():
-        relabeled = _one_caption_label(rows) if index < split else set()
-        by[index] = _join_touching(
-            body[index].get("text") or "", rows, relabeled
-        )
+        text = body[index].get("text") or ""
+        relabeled = set()
+        if index < split:
+            relabeled = _one_caption_label(rows) | names
+        by[index] = _join_touching(text, rows, relabeled)
     split = head_matter_end(body, by)
     new_body: list[dict] = []
     new_spans: list[dict] = []
