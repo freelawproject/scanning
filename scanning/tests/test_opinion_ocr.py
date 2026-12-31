@@ -810,6 +810,55 @@ class TestTheVerdict(OpinionOcrTestCase):
         self.assertAlmostEqual(unit["share"], touch / height, places=3)
         self.assertLess(unit["share"], opinion_ocr.EXCLUDE_SHARE)
 
+    def test_a_black_box_over_a_small_part_of_a_kept_cell_is_named(self):
+        """The box is too small to take the cell, so the cell goes into
+        the text whole and the unit says which box is in it (#720)."""
+        x0, y0, x1, y1 = to_pt(BODY_A)
+        middle = (y0 + y1) / 2
+        row = self.redact(
+            2,
+            [x0, middle, x1, middle + (y1 - y0) * 0.05],
+            rect_type=Redaction.MANUAL_TYPE,
+        )
+
+        document = self.write()
+
+        unit = self.unit(document, 1, "body A")
+        self.assertIsNone(unit["exclusion"])
+        self.assertEqual(unit["small_cover"]["redaction_id"], row.pk)
+        self.assertEqual(unit["small_cover"]["rect_type"], "manual")
+        self.assertEqual(unit["small_cover"]["share"], unit["share"])
+        self.assertLess(unit["share"], opinion_ocr.EXCLUDE_SHARE)
+        self.assertEqual(document["counts"]["small_cover"], 1)
+        self.assertNotIn("small_cover", self.unit(document, 1, "body B"))
+
+    def test_a_white_strip_over_a_small_part_of_a_cell_is_not_named(self):
+        """A margin strip hides no words, and it reaches into the cell
+        beside it on many pages."""
+        x0, y0, x1, y1 = to_pt(BODY_B)
+        self.redact(
+            2,
+            [0.0, y0, x1, y0 + (y1 - y0) * 0.05],
+            rect_type=Redaction.MARGIN_TYPE,
+            fill="white",
+        )
+
+        document = self.write()
+
+        unit = self.unit(document, 1, "body B")
+        self.assertGreater(unit["share"], 0)
+        self.assertNotIn("small_cover", unit)
+        self.assertEqual(document["counts"]["small_cover"], 0)
+
+    def test_a_box_that_takes_the_cell_is_not_a_small_cover(self):
+        x0, y0, x1, y1 = to_pt(BODY_A)
+        self.redact(2, [x0, y0, x1, y0 + (y1 - y0) * 0.4])
+
+        document = self.write()
+
+        self.assertNotIn("small_cover", self.unit(document, 1, "body A"))
+        self.assertEqual(document["counts"]["small_cover"], 0)
+
     def test_a_cell_a_box_covers_by_a_third_is_partial(self):
         x0, y0, x1, y1 = to_pt(BODY_A)
         self.redact(2, [x0, y0, x1, y0 + (y1 - y0) * 0.4])
