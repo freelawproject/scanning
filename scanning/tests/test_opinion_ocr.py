@@ -2744,6 +2744,42 @@ class TestTheBracketToken(OpinionOcrTestCase):
             document["schema_version"], opinion_ocr.SCHEMA_VERSION
         )
 
+    def test_a_box_that_deleted_no_bracket_marks_the_unit(self):
+        """The box is over a paragraph number, which is no token: the
+        PDF is black there and the text keeps the words (#721)."""
+        self.body_a(2, "(a) The court held.")
+        row = self.bracket(2)
+
+        document = self.write()
+
+        unit = document["pages"][1]["units"][1]
+        self.assertEqual(unit["text"], "(a) The court held.")
+        self.assertEqual(unit["bracket_unread"], {"redaction_id": row.pk})
+        self.assertEqual(document["counts"]["bracket_unread"], 1)
+        self.assertEqual(
+            self.mistral()["pages"][1]["units"][1]["bracket_unread"],
+            {"redaction_id": row.pk},
+        )
+
+    def test_a_box_that_deleted_its_bracket_marks_nothing(self):
+        self.body_a(2, "[1] The court held.")
+        self.bracket(2)
+
+        document = self.write()
+
+        self.assertNotIn("bracket_unread", document["pages"][1]["units"][1])
+        self.assertEqual(document["counts"]["bracket_unread"], 0)
+
+    def test_a_curator_s_box_that_deleted_nothing_is_not_marked(self):
+        """It is measured as a redaction, so the verdict answers it."""
+        self.body_a(2, "(a) The court held.")
+        self.bracket(2, rect_type=Redaction.MANUAL_TYPE)
+
+        document = self.write()
+
+        self.assertNotIn("bracket_unread", document["pages"][1]["units"][1])
+        self.assertEqual(document["counts"]["bracket_unread"], 0)
+
     def test_a_large_bracket_box_no_longer_drops_the_words(self):
         """A share of 0.3 excluded the unit before #373."""
         self.body_a(2, "[14, 15] It is well settled that")
@@ -3046,6 +3082,82 @@ class TestTheCoveredShare(TestCase):
         boxes = [[0, 0, 10, 10], [5, 5, 15, 15]]
 
         self.assertEqual(opinion_ocr.union_area(boxes), 175.0)
+
+
+class TestTheUnreadBracket(TestCase):
+    """``opinion_ocr.mark_unread_brackets``: the box is judged, and the
+    kept units it touches are marked (#721)."""
+
+    ABOVE = [36.0, 60.0, 288.0, 108.0]
+    OWN = [36.0, 106.0, 288.0, 200.0]
+    #: A bracket box at the top left of ``OWN`` that reaches 2 points
+    #: into ``ABOVE``.
+    BOX = {
+        "id": 7,
+        "rect_type": "HEADNOTE_BRACKET",
+        "x0": 36.0,
+        "y0": 106.0,
+        "x1": 60.0,
+        "y1": 118.0,
+    }
+
+    @staticmethod
+    def unit(box, removed=None, exclusion=None):
+        out = {"box_pt": box, "exclusion": exclusion}
+        if removed:
+            out["removed"] = removed
+        return out
+
+    def test_a_box_no_unit_answers_marks_every_kept_unit_it_touches(self):
+        units = [self.unit(self.ABOVE), self.unit(self.OWN)]
+
+        count = opinion_ocr.mark_unread_brackets(units, [self.BOX])
+
+        self.assertEqual(count, 1)
+        self.assertEqual(units[0]["bracket_unread"], {"redaction_id": 7})
+        self.assertEqual(units[1]["bracket_unread"], {"redaction_id": 7})
+
+    def test_the_token_of_its_own_unit_answers_for_the_neighbour(self):
+        units = [self.unit(self.ABOVE), self.unit(self.OWN, removed=["[1]"])]
+
+        count = opinion_ocr.mark_unread_brackets(units, [self.BOX])
+
+        self.assertEqual(count, 0)
+        self.assertNotIn("bracket_unread", units[0])
+
+    def test_a_box_over_units_the_verdict_took_marks_nothing(self):
+        taken = {"reason": "redaction"}
+        units = [self.unit(self.OWN, exclusion=taken)]
+
+        self.assertEqual(
+            opinion_ocr.mark_unread_brackets(units, [self.BOX]), 0
+        )
+        self.assertNotIn("bracket_unread", units[0])
+
+    def test_a_unit_the_verdict_took_is_not_marked_beside_a_kept_one(self):
+        taken = {"reason": "redaction"}
+        units = [self.unit(self.ABOVE, exclusion=taken), self.unit(self.OWN)]
+
+        self.assertEqual(
+            opinion_ocr.mark_unread_brackets(units, [self.BOX]), 1
+        )
+        self.assertNotIn("bracket_unread", units[0])
+        self.assertIn("bracket_unread", units[1])
+
+    def test_a_box_that_touches_no_unit_counts_nothing(self):
+        units = [self.unit([300.0, 400.0, 500.0, 500.0])]
+
+        self.assertEqual(
+            opinion_ocr.mark_unread_brackets(units, [self.BOX]), 0
+        )
+
+    def test_a_unit_with_no_box_is_passed_over(self):
+        units = [self.unit(None), self.unit(self.OWN)]
+
+        self.assertEqual(
+            opinion_ocr.mark_unread_brackets(units, [self.BOX]), 1
+        )
+        self.assertNotIn("bracket_unread", units[0])
 
 
 class TestTheBracketBox(TestCase):

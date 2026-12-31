@@ -182,6 +182,7 @@ from django.db.models import Case, DateTimeField, F, Q, Value, When
 from django.utils import timezone
 
 from scanning import (
+    brackets,
     casebody,
     detections,
     markup,
@@ -401,6 +402,7 @@ ENSEMBLE_CHECKS = frozenset(
         OpinionCheck.FIGURE_ONE_ENGINE,
         OpinionCheck.FIGURE_TO_CHECK,
         OpinionCheck.FOREIGN_FOOTNOTES,
+        OpinionCheck.BRACKET_BOX_UNREAD,
     }
 )
 
@@ -1908,6 +1910,9 @@ def _merge(
         # (``removed``, #373). A drop of such a group writes no
         # ``PARTIAL_REDACTION`` card (#419).
         "bracket": any(m.get("bracket") for m in ordered),
+        # Whether a bracket box that deleted no token touches a member
+        # the verdict kept (``opinion_ocr.mark_unread_brackets``, #721).
+        "bracket_unread": any(m.get("bracket_unread") for m in kept),
         "clean": clean,
         # How many things under a box this reading lost (``_uncover``).
         # Never their words: they are the text under a redaction.
@@ -2011,6 +2016,13 @@ def _group(
         # ``FIGURE_TO_CHECK`` card names it (#463).
         "picture_partial": any(
             unit.get("picture_partial") for unit in merged.values()
+        ),
+        # A kept group under a bracket box that deleted no token in
+        # one engine's reading: the ``BRACKET_BOX_UNREAD`` card counts
+        # it (#721). One engine is enough, because the reading that
+        # kept the bracket can be the one the vote takes.
+        "bracket_unread": any(
+            unit.get("bracket_unread") for unit in merged.values()
         ),
     }
 
@@ -3562,6 +3574,9 @@ def _units_of(page: dict, engine: str) -> tuple[list[dict], list[dict]]:
             "table": unit.get("table"),
             # The glue deleted a bracket token of this unit (#373).
             "bracket": bool(unit.get("removed")),
+            # A bracket box that deleted no token touches this kept
+            # unit (#721). A document glued before has none.
+            "bracket_unread": bool(unit.get("bracket_unread")),
         }
         (placed if box else unplaced).append(entry)
     return placed, unplaced
@@ -3639,6 +3654,9 @@ def _counts() -> dict:
         # The groups dropped where the detections drew nothing
         # (``opinion_ocr.UNDETECTED``), the ``UNDETECTED_TEXT`` card.
         "undetected": 0,
+        # The kept groups under a bracket box that deleted no token
+        # (#721), the ``BRACKET_BOX_UNREAD`` card.
+        "bracket_unread": 0,
         # The undetected drops a majority of the engines read alike:
         # the shape of a column the detections missed, an ERROR card.
         "undetected_agreed": 0,
@@ -4143,6 +4161,31 @@ def blocks_below(groups: list[dict], group: dict) -> list[int]:
     ]
 
 
+def _base_still_read(edit: dict, text: str) -> bool:
+    """Say whether the text a ``TEXT`` edit judged is the text read now.
+
+    The two are compared by the key of the vote. One other change is
+    read as none (#721): the engines' text lost a headnote bracket the
+    curator saw at the start of a line, because the glue deletes it
+    now, and the curator's own text holds no such bracket. The edit
+    was written against the same words, so it is applied and not left
+    to wait for a person. An edit whose text keeps the bracket waits:
+    applied as typed, it would write the bracket back.
+
+    :param edit: The entry of the ``TEXT`` edit.
+    :param text: The text the engines read now.
+    :returns: Whether the edit is applied.
+    :rtype: bool
+    """
+    key = compare_text(text)
+    if compare_text(edit["base_text"]) == key:
+        return True
+    without, deleted = brackets.strip_line_tokens(edit["base_text"])
+    if not deleted or brackets.strip_line_tokens(edit["text"])[1]:
+        return False
+    return compare_text(without) == key
+
+
 def _unresolved(edit: dict, reason: str) -> dict:
     """Return the entry of one edit the build did not apply.
 
@@ -4423,9 +4466,7 @@ def build_page(
             # The curator judged the text they saw. When the engines
             # now read other words, that judgement is of a text that is
             # not there, and the edit waits for a person.
-            if compare_text(written["base_text"]) != compare_text(
-                read_back["text"]
-            ):
+            if not _base_still_read(written, read_back["text"]):
                 unresolved.append(_unresolved(written, EDIT_BASE_CHANGED))
             else:
                 read_back = _human_read(read_back, written, group["engines"])
@@ -4482,6 +4523,7 @@ def build_page(
                 "n_low_confidence": read_back["n_low_confidence"],
                 "level": None,
                 "human": human,
+                "bracket_unread": group.get("bracket_unread", False),
                 "section_edit": (group.get("_section_edit") or {}).get("id"),
                 "tokens": read_back["tokens"],
                 "text": read_back["text"],
@@ -4568,6 +4610,9 @@ def build_page(
     )
     entry["counts"]["figure_partial"] = sum(
         1 for drop in entry["dropped"] if drop.get("picture_partial")
+    )
+    entry["counts"]["bracket_unread"] = sum(
+        1 for group in entry["groups"] if group.get("bracket_unread")
     )
     entry["counts"]["undetected"] = sum(
         1
@@ -5315,6 +5360,20 @@ def rebuild_findings(opinion: Opinion, document: dict) -> int:
                     standing,
                 )
             )
+        if counts.get("bracket_unread"):
+            # The box blacks the PDF out and did nothing to the text
+            # (#721). A warning: the box is as often one the model
+            # drew over a paragraph number as a bracket left in.
+            cards.append(
+                _card(
+                    opinion,
+                    page_number,
+                    OpinionCheck.BRACKET_BOX_UNREAD,
+                    Issue.Severity.WARNING,
+                    _bracket_unread_message(counts["bracket_unread"]),
+                    standing,
+                )
+            )
         if counts.get("undetected"):
             # The glue left text out on the detections' word, and the
             # approval waits until a person has looked at the page and
@@ -5499,6 +5558,22 @@ def _unread_message(page: dict) -> str:
             "and nothing could be aligned. The page has no text."
         )
     return "No engine read this page, so it has no text."
+
+
+def _bracket_unread_message(count: int) -> str:
+    """Return the line of one ``BRACKET_BOX_UNREAD`` card (#721).
+
+    :param count: The kept blocks of the page under a bracket box that
+        deleted no bracket.
+    :returns: The message.
+    :rtype: str
+    """
+    return (
+        f"A headnote bracket box touches {count} block(s) on this page "
+        "and no bracket was deleted there, in the reading of at least "
+        "one engine. Check that the box is over a bracket, and that "
+        "the bracket is not in the text."
+    )
 
 
 def _partial_message(page: dict) -> str:
