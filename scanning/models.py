@@ -2880,15 +2880,27 @@ class OpinionCheck(models.TextChoices):
         "foreign_footnotes",
         "Footnotes of the opinion before are left out",
     )
+    # The boxes of an approved opinion moved after its approval, and its
+    # text and PDF are the ones from before (``opinions.create_rows``,
+    # #719).
+    INPUTS_CHANGED = (
+        "inputs_changed",
+        "The boxes changed after the approval",
+    )
 
 
-#: The checks a curator may dismiss. The two stale checks are facts
-#: about a row, not judgements, so the way out is to fix the row, the
-#: rule of ``STALE_REVIEW2_CHECKS``.
+#: The checks a curator may dismiss. The stale checks are facts about
+#: a row, not judgements, so the way out is to fix the row, the rule of
+#: ``STALE_REVIEW2_CHECKS``. ``opinions.create_rows`` is their one
+#: writer.
 STALE_OPINION_CHECKS = frozenset(
-    {OpinionCheck.STALE_PAGE_NUMBER, OpinionCheck.ORPHANED_OPINION}
+    {
+        OpinionCheck.STALE_PAGE_NUMBER,
+        OpinionCheck.ORPHANED_OPINION,
+        OpinionCheck.INPUTS_CHANGED,
+    }
 )
-#: The checks no dismissal answers: the two stale checks, and a human
+#: The checks no dismissal answers: the stale checks, and a human
 #: edit the text no longer holds (#376), whose way out is its Undo or a
 #: new edit. A dismissal would hide a decision of a person that is not
 #: in the text.
