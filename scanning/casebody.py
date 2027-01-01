@@ -951,6 +951,138 @@ def _one_caption_label(rows: list[dict]) -> set[int]:
     return relabeled
 
 
+#: The number of a defendant, as a caption prints it: "(1)".
+_PARTY_NUMBER = re.compile(r"\(\d+\)")
+#: The words of a caption's own separator, in lower case.
+_VERSUS = re.compile(r"(?:v|vs|versus)\Z")
+#: Words that are a separator in any case, and never a part of a name.
+_VERSUS_WORD = re.compile(r"(?:vs|versus)\Z", re.IGNORECASE)
+
+
+def _number_parties(
+    text: str, rows: list[dict], party_next: bool = False
+) -> list[dict]:
+    """Give the number of a defendant to the party it numbers (#734).
+
+    A caption can number its defendants ("v. (1) John ROE, (2) Jane
+    DOE"), and the tagger gives the number a ``party`` span of its own,
+    or leaves it at the end of the span before ("John ROE, (2)").
+    CourtListener names the case by the first ``party`` after the
+    separator, and a number is no name.
+
+    A ``party`` span that is a number alone joins the ``party`` span
+    after it. A ``party`` span that starts with a number and ends with
+    another gives that last number to the ``party`` span after it: the
+    first number shows the caption numbers its parties, so the last one
+    is the next party's and never a part of this one's name ("John DOE
+    (2)").
+
+    A number alone that ends its paragraph, with the party it numbers
+    at the start of the next one (``party_next``), loses its span: a
+    span cannot run over two paragraphs, and the number with no tag is
+    no party.
+
+    :param text: The text of a head-matter paragraph.
+    :param rows: Its spans in text order, copies the caller owns.
+    :param party_next: Whether the next paragraph is of the head matter
+        and starts with a ``party`` span.
+    :returns: The spans in text order.
+    :rtype: list[dict]
+    """
+    if (
+        party_next
+        and rows
+        and rows[-1]["label"] == "party"
+        and not text[rows[-1]["end"] :].strip(_EDGE)
+        and _PARTY_NUMBER.fullmatch(
+            text[rows[-1]["start"] : rows[-1]["end"]].strip(_EDGE)
+        )
+    ):
+        rows = rows[:-1]
+    out: list[dict] = []
+    for at, row in enumerate(rows):
+        following = rows[at + 1] if at + 1 < len(rows) else None
+        if (
+            row["label"] != "party"
+            or following is None
+            or following["label"] != "party"
+            or text[row["end"] : following["start"]].strip(_EDGE)
+        ):
+            out.append(row)
+            continue
+        words = text[row["start"] : row["end"]].rstrip(_EDGE)
+        offset = len(words) - len(words.lstrip(_EDGE))
+        numbers = list(_PARTY_NUMBER.finditer(words))
+        if not numbers or numbers[0].start() != offset:
+            out.append(row)
+            continue
+        last = numbers[-1]
+        if last.end() != len(words):
+            out.append(row)
+            continue
+        following["start"] = row["start"] + last.start()
+        if len(numbers) == 1:
+            # The number alone: the span is the next party's start.
+            continue
+        row["end"] = row["start"] + len(words[: last.start()].rstrip())
+        out.append(row)
+    return out
+
+
+def _name_separators(
+    body: list[dict], by: dict[int, list[dict]], split: int
+) -> set[int]:
+    """Relabel a part of a party's name the tagger read as a separator.
+
+    The tagger gives the ``separator`` label to a part of a name that
+    reads like one: the "V" of "John J. ROE, V, Appellant" (the fifth),
+    the initial of "JANE V., Plaintiff", a last name ("Kham
+    VONGPHAKDY, Petitioner"). The party is then cut there, and
+    CourtListener takes the role after it for the second party (#734).
+
+    A ``separator`` span of the head matter is a ``party`` when:
+
+    - its words are not a "v." in lower case, nor a "vs." or a
+      "versus" in any case, which are never a part of a name;
+    - the next ``separator`` span is a "v.", a "vs." or a "versus" in
+      lower case, the caption's own;
+    - at most one span stands between the two, a ``party``: the role
+      of the name ("Appellant"). Two parties between them are the end
+      of one case and the start of the next ("STATE V. ROE" and "Jane
+      DOE v. COUNTY"), and both separators are real.
+
+    A caption with no such separator after it is left as it is.
+
+    :param body: The body paragraphs.
+    :param by: The spans of each paragraph, changed in place.
+    :param split: :func:`head_matter_end`.
+    :returns: The ``id`` of every span it relabeled, which
+        :func:`_join_touching` joins to the ``party`` beside it.
+    :rtype: set[int]
+    """
+    relabeled: set[int] = set()
+    # The separator that can be a part of a name, and the labels of the
+    # spans after it.
+    doubt: dict | None = None
+    between: list[str] = []
+    for index in sorted(by):
+        if index >= split:
+            break
+        text = body[index].get("text") or ""
+        for row in by[index]:
+            if row["label"] != "separator":
+                between.append(row["label"])
+                continue
+            words = text[row["start"] : row["end"]].strip(_EDGE)
+            own = bool(_VERSUS.match(words))
+            if own and doubt is not None and between in ([], ["party"]):
+                doubt["label"] = "party"
+                relabeled.add(id(doubt))
+            doubt = None if own or _VERSUS_WORD.match(words) else row
+            between = []
+    return relabeled
+
+
 def _join_touching(
     text: str, rows: list[dict], relabeled: set[int] = frozenset()
 ) -> list[dict]:
@@ -1145,7 +1277,10 @@ def repair_spans(
     1. A word a span edge cuts goes whole to the longest span that
        touches it (:func:`_snap_to_words`), in every paragraph.
     2. A head-matter line with one caption label gives it to its other
-       spans (:func:`_one_caption_label`).
+       spans (:func:`_one_caption_label`). A part of a name read as a
+       ``separator`` is a ``party`` (:func:`_name_separators`), and the
+       number of a defendant goes to its party
+       (:func:`_number_parties`, #734).
     3. The spans of one label that only :data:`_EDGE` separates are
        one (:func:`_join_touching`), in every paragraph.
     4. A head-matter paragraph that caption spans cover is one
@@ -1173,11 +1308,22 @@ def repair_spans(
     }
     by = {index: rows for index, rows in by.items() if rows}
     split = head_matter_end(body, by)
+    names = _name_separators(body, by, split)
     for index, rows in by.items():
-        relabeled = _one_caption_label(rows) if index < split else set()
-        by[index] = _join_touching(
-            body[index].get("text") or "", rows, relabeled
-        )
+        text = body[index].get("text") or ""
+        relabeled = set()
+        if index < split:
+            relabeled = _one_caption_label(rows) | names
+            after = by.get(index + 1) if index + 1 < split else None
+            party_next = bool(
+                after
+                and after[0]["label"] == "party"
+                and not (body[index + 1].get("text") or "")[
+                    : after[0]["start"]
+                ].strip(_EDGE)
+            )
+            rows = _number_parties(text, rows, party_next)
+        by[index] = _join_touching(text, rows, relabeled)
     split = head_matter_end(body, by)
     new_body: list[dict] = []
     new_spans: list[dict] = []
