@@ -3181,6 +3181,43 @@
             .catch(function () { /* the finding count stays */ });
     }
 
+    /**
+     * Send "Open the volume" to the page in view.
+     *
+     * The link is written with the opinion's first page in its hash.
+     * Before it is followed the hash is moved to the first page still
+     * showing in the pages column: page ``n`` of the opinion is page
+     * ``start + n`` of the volume, in the space of the apply run the
+     * link names. A row with no run keeps its plain link.
+     *
+     * The click alone would miss a middle click and "Open link in new
+     * tab", which follow the link with no click event. So the hash is
+     * moved when a pointer goes down on the link, when its menu opens
+     * and when a key is pressed on it, all of which come before the
+     * browser reads the address.
+     */
+    function bindVolumeLink() {
+        var link = document.getElementById('open-volume');
+        if (!link || !pagesColumn || !link.dataset.applyRun) { return; }
+        var start = parseInt(link.dataset.startIndex, 10);
+        function aim() {
+            var top = pagesColumn.getBoundingClientRect().top;
+            var pages = pagesColumn.querySelectorAll('.opinion-page');
+            var inView = 0;
+            for (var i = 0; i < pages.length; i++) {
+                if (pages[i].getBoundingClientRect().bottom > top + 1) {
+                    inView = parseInt(pages[i].dataset.pageIndex, 10);
+                    break;
+                }
+            }
+            link.hash = '#pdf=' + (start + inView) +
+                '&run=' + link.dataset.applyRun;
+        }
+        ['pointerdown', 'contextmenu', 'keydown', 'click'].forEach(
+            function (name) { link.addEventListener(name, aim); }
+        );
+    }
+
     document.addEventListener('DOMContentLoaded', function () {
         root = document.getElementById('opinion-review');
         if (!root) { return; }
@@ -3193,6 +3230,7 @@
         bindZoom();
         bindQuiet();
         bindHelp();
+        bindVolumeLink();
         if (pagesColumn) {
             pdfjsLib.GlobalWorkerOptions.workerSrc =
                 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/' +

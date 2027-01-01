@@ -3445,6 +3445,22 @@ class Opinion(AbstractDateTimeModel):
         """
         return self.revision_prefix(self.glue_revision)
 
+    @property
+    def volume_hash(self) -> str:
+        """The hash that opens step 2 of the volume at the first page.
+
+        Appended to the step-2 address of the scan. It names the page
+        and the apply run the index belongs to, and the viewer jumps
+        only while it draws that run (``jumpToHashTarget`` in
+        ``viewer_sidebar.js``): an index of a superseded run, or one
+        read against the volume as uploaded, would open another page.
+        Empty for a row with no run, whose link opens the volume at its
+        first page.
+        """
+        if self.apply_run_id is None:
+            return ""
+        return f"#pdf={self.start_page_index}&run={self.apply_run_id}"
+
     def __str__(self):
         return f"Opinion {self.first_printed_page}.{self.index_in_page}"
 

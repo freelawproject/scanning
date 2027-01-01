@@ -148,7 +148,7 @@
           {% if opinion.index_in_page %}<span class="text-xs text-gray-500 dark:text-gray-400">({{ opinion.index_in_page|add:1 }})</span>{% endif %}
         </td>
         <td class="px-3 py-2 text-sm whitespace-nowrap">
-          <a href="{% url 'scan_process' pk=opinion.scan.pk %}" class="text-blue-600 dark:text-blue-400 hover:underline">
+          <a href="{% url 'scan_process' pk=opinion.scan.pk %}{% if opinion.volume_hash %}?step=2{{ opinion.volume_hash }}{% endif %}" class="text-blue-600 dark:text-blue-400 hover:underline"{% if opinion.volume_hash %} title="Open step 2 of the volume at this opinion's first page"{% endif %}>
             {{ opinion.scan.reporter.short_name|upper }} vol. {{ opinion.scan.volume }}
           </a>
         </td>

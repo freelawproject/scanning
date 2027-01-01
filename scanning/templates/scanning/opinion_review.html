@@ -140,7 +140,14 @@
       <i class="fa-solid fa-rotate"></i> Read the OCR documents again
     </button>
     {% endif %}
-    <a href="{% url 'scan_process' pk=opinion.scan.pk %}?step=2" class="btn-outline text-sm">
+    {% comment %}
+      Step 2 at the opinion's first page (#730). The script moves the
+      hash to the page in view at the click (bindVolumeLink), from the
+      two values written here.
+    {% endcomment %}
+    <a href="{% url 'scan_process' pk=opinion.scan.pk %}?step=2{{ opinion.volume_hash }}" class="btn-outline text-sm"
+       id="open-volume" data-start-index="{{ opinion.start_page_index }}" data-apply-run="{{ opinion.apply_run_id|default_if_none:'' }}"
+       title="Open step 2 of the volume at the page in view">
       <i class="fa-solid fa-book"></i> Open the volume
     </a>
   </div>

@@ -55,6 +55,29 @@ class TestOpinionList(ScanningTestCase):
 
         self.assertEqual(response.status_code, 302)
 
+    def test_the_scan_link_opens_step_two_at_the_opinion(self):
+        """The index belongs to the row's apply run, which the hash
+        names (#730)."""
+        run = ApplyRun.objects.create(scan=self.scan, number=1)
+        Opinion.objects.filter(pk=self.opinion.pk).update(
+            start_page_index=14, apply_run=run
+        )
+        step_two = reverse("scan_process", kwargs={"pk": self.scan.pk})
+
+        response = self.client.get(reverse("opinion_list"))
+
+        self.assertContains(
+            response, f'href="{step_two}?step=2#pdf=14&amp;run={run.pk}"'
+        )
+
+    def test_the_scan_link_of_a_row_with_no_run_is_the_plain_one(self):
+        step_two = reverse("scan_process", kwargs={"pk": self.scan.pk})
+
+        response = self.client.get(reverse("opinion_list"))
+
+        self.assertContains(response, f'href="{step_two}"')
+        self.assertNotContains(response, "#pdf=")
+
     def test_the_page_lists_the_new_rows(self):
         response = self.client.get(reverse("opinion_list"))
 
@@ -721,6 +744,32 @@ class TestOpinionReview(ScanningTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "237 CAL 412")
         self.assertContains(response, "Ready for text review")
+
+    def test_the_volume_link_opens_step_two_at_the_opinion(self):
+        """The hash, and the two values the script moves it with to
+        the page in view (#730)."""
+        run = ApplyRun.objects.create(scan=self.scan, number=1)
+        Opinion.objects.filter(pk=self.opinion.pk).update(
+            start_page_index=14, apply_run=run
+        )
+        step_two = reverse("scan_process", kwargs={"pk": self.scan.pk})
+
+        response = self.client.get(self.url)
+
+        self.assertContains(
+            response, f'href="{step_two}?step=2#pdf=14&amp;run={run.pk}"'
+        )
+        self.assertContains(response, 'data-start-index="14"')
+        self.assertContains(response, f'data-apply-run="{run.pk}"')
+
+    def test_the_volume_link_of_a_row_with_no_run_names_no_page(self):
+        step_two = reverse("scan_process", kwargs={"pk": self.scan.pk})
+
+        response = self.client.get(self.url)
+
+        self.assertContains(response, f'href="{step_two}?step=2"')
+        self.assertContains(response, 'data-apply-run=""')
+        self.assertNotContains(response, "#pdf=")
 
     def test_the_page_shows_the_findings(self):
         OpinionFindingFactory(
