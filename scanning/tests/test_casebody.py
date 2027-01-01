@@ -2121,6 +2121,313 @@ class TestTheCaptionCut(TestCase):
         self.assertEqual(written.replace(" ", ""), text.replace(" ", ""))
 
 
+def labeled(paragraphs, *labels):
+    """Return the paragraphs and one span per ``(index, words, label)``.
+
+    The span is over the first place ``words`` stand in the paragraph.
+    """
+    return (
+        [para(text) for text in paragraphs],
+        [
+            span(index, paragraphs[index].index(words),
+                 paragraphs[index].index(words) + len(words), label)
+            for index, words, label in labels
+        ],
+    )  # fmt: skip
+
+
+class TestThePartyAfterTheSeparator(TestCase):
+    """The bare words after a "v." of a caption line are a party (#679).
+
+    The tagger labels the party before the "v." of a one-line entry and
+    its docket number, and leaves the party after it with no label.
+    """
+
+    def entry(self, paragraphs, *labels):
+        """Build an entry with no author line, and return its head."""
+        body, spans = labeled([*paragraphs, "The motion is denied."], *labels)
+        _xml, root = build(doc(*body), *spans)
+        return root
+
+    def test_the_bare_words_before_the_docket_number_are_a_party(self):
+        root = self.entry(
+            ["STATE v. ROE 2025-0001", "Supreme Court of Example."],
+            (0, "STATE", "party"),
+            (0, "v.", "separator"),
+            (0, "2025-0001", "docketnumber"),
+            (1, "Supreme Court of Example.", "court"),
+        )
+
+        self.assertEqual(
+            [c.tag for c in head_of(root)],
+            ["parties", "docketnumber", "court"],
+        )
+        self.assertEqual(
+            [(c.tag, c.text) for c in root.find("parties")],
+            [("party", "STATE"), ("separator", "v."), ("party", "ROE")],
+        )
+        self.assertEqual(root.find("docketnumber").text, "2025-0001")
+
+    def test_the_bare_words_at_the_end_of_the_line_are_a_party(self):
+        root = self.entry(
+            ["STATE v. ROE.", "2025-0001"],
+            (0, "STATE", "party"),
+            (0, "v.", "separator"),
+            (1, "2025-0001", "docketnumber"),
+        )
+
+        self.assertEqual(
+            [(c.tag, c.text) for c in root.find("parties")],
+            [("party", "STATE"), ("separator", "v."), ("party", "ROE.")],
+        )
+
+    def test_printed_citations_before_the_caption_do_not_stop_it(self):
+        """The tagger has no label for a citation, and a line can open
+        with two of them, which no rule cuts off (#716 cuts one)."""
+        text = "177 Ohio St.3d 1457 2025-Ohio-719 STATE v. ROE 2025-0001"
+        root = self.entry(
+            [text, "Supreme Court of Example."],
+            (0, "STATE", "party"),
+            (0, "v.", "separator"),
+            (0, "2025-0001", "docketnumber"),
+            (1, "Supreme Court of Example.", "court"),
+        )
+
+        line = head_of(root)[0]
+        self.assertEqual(line.tag, "p")
+        self.assertEqual(
+            [(c.tag, c.text) for c in line],
+            [
+                ("party", "STATE"),
+                ("separator", "v."),
+                ("party", "ROE"),
+                ("docketnumber", "2025-0001"),
+            ],
+        )
+
+    def test_a_party_span_takes_the_bare_words_before_it(self):
+        """Two ``party`` spans are two parties, so a name the model cut
+        is never written as two."""
+        root = self.entry(
+            ["STATE OF EXAMPLE VS. JOHN Q. ROE", "Court of Appeal."],
+            (0, "STATE OF EXAMPLE", "party"),
+            (0, "VS.", "separator"),
+            (0, "Q. ROE", "party"),
+            (1, "Court of Appeal.", "court"),
+        )
+
+        self.assertEqual(
+            [c.text for c in root.find("parties")],
+            ["STATE OF EXAMPLE", "VS.", "JOHN Q. ROE"],
+        )
+
+    def test_a_line_that_opens_with_the_separator_takes_it_too(self):
+        root = self.entry(
+            ["STATE v.", "v. ROE 2025-0001"],
+            (0, "STATE", "party"),
+            (0, "v.", "separator"),
+            (1, "v.", "separator"),
+            (1, "2025-0001", "docketnumber"),
+        )
+
+        self.assertEqual(
+            [c.tag for c in root.find("parties")],
+            ["party", "separator", "separator", "party"],
+        )
+
+    def test_bare_words_with_a_number_are_left(self):
+        """A docket number the model missed too is never part of a name."""
+        root = self.entry(
+            ["DOE v. ROE, C.A. No. 5:20-01182", "Example Panel."],
+            (0, "DOE", "party"),
+            (0, "v.", "separator"),
+            (1, "Example Panel.", "court"),
+        )
+
+        self.assertEqual(len(root.findall(".//party")), 1)
+
+    def test_a_sentence_that_names_a_case_is_left(self):
+        text = "The appeal in STATE v. ROE 2025-0001 is dismissed."
+        root = self.entry(
+            [text, "Supreme Court of Example."],
+            (0, "STATE", "party"),
+            (0, "v.", "separator"),
+            (0, "2025-0001", "docketnumber"),
+            (1, "Supreme Court of Example.", "court"),
+        )
+
+        self.assertEqual(len(root.findall(".//party")), 1)
+
+    def test_bare_words_after_another_label_are_left(self):
+        root = self.entry(
+            ["STATE v. ROE 2025-0001 Franklin", "Supreme Court of Example."],
+            (0, "STATE", "party"),
+            (0, "v.", "separator"),
+            (0, "ROE", "party"),
+            (0, "2025-0001", "docketnumber"),
+            (1, "Supreme Court of Example.", "court"),
+        )
+
+        self.assertEqual(
+            [c.text for c in root.findall(".//party")], ["STATE", "ROE"]
+        )
+        self.assertIsNone(root.find("parties"))
+
+    def test_a_line_turned_down_keeps_its_spans(self):
+        """The bare "Franklin" turns the line down, so the ``party``
+        before it does not take the bare "JOHN" either."""
+        root = self.entry(
+            [
+                "STATE v. JOHN Q. ROE 2025-0001 Franklin",
+                "Supreme Court of Example.",
+            ],
+            (0, "STATE", "party"),
+            (0, "v.", "separator"),
+            (0, "Q. ROE", "party"),
+            (0, "2025-0001", "docketnumber"),
+            (1, "Supreme Court of Example.", "court"),
+        )
+
+        self.assertEqual(
+            [c.text for c in root.findall(".//party")], ["STATE", "Q. ROE"]
+        )
+
+    def test_a_sentence_of_the_opinion_that_opens_with_a_case_is_left(self):
+        """With no author line every paragraph is before the first
+        author, and the sentence must not carry the head matter down."""
+        body, spans = labeled(
+            [
+                "DOE v. ROE",
+                "Supreme Court of Example.",
+                "The motion is denied.",
+                "STATE v. ROE is controlling.",
+                "It is so ordered.",
+            ],
+            (0, "DOE", "party"),
+            (0, "v.", "separator"),
+            (0, "ROE", "party"),
+            (1, "Supreme Court of Example.", "court"),
+            (3, "STATE", "party"),
+            (3, "v.", "separator"),
+        )
+
+        new_body, new_spans = casebody.repair_spans(body, spans)
+
+        # The caption line is cut in three, so the opinion starts at 4
+        # and the sentence is paragraph 5.
+        self.assertEqual(
+            casebody.head_matter_end(
+                new_body, casebody._spans_by_paragraph(new_body, new_spans)
+            ),
+            4,
+        )
+        self.assertEqual(new_body[5]["text"], "STATE v. ROE is controlling.")
+        self.assertEqual(
+            [row["label"] for row in new_spans if row["paragraph"] == 5],
+            ["party", "separator"],
+        )
+
+    def test_the_stored_spans_do_not_change(self):
+        body, spans = labeled(
+            ["STATE v. ROE 2025-0001"],
+            (0, "STATE", "party"),
+            (0, "v.", "separator"),
+            (0, "2025-0001", "docketnumber"),
+        )
+        before = [dict(row) for row in spans]
+
+        casebody.repair_spans(body, spans)
+
+        self.assertEqual(spans, before)
+
+
+class TestACaptionLineOfTwoElements(TestCase):
+    """A line several caption spans cover is a caption line (#679).
+
+    An entry with no author line ends its head matter after the last
+    caption line. A line that holds two elements has no span that
+    covers it whole, and the head matter ended at the "v." above it.
+    """
+
+    def test_the_head_matter_runs_past_the_separator(self):
+        body, spans = labeled(
+            [
+                "166 Ohio St.3d 1431 2022-Ohio-871",
+                "DOE",
+                "v.",
+                "ROE 2025-0001",
+                "Supreme Court of Example. March 18, 2022",
+                "The motion is denied.",
+            ],
+            (1, "DOE", "party"),
+            (2, "v.", "separator"),
+            (3, "ROE", "party"),
+            (3, "2025-0001", "docketnumber"),
+            (4, "Supreme Court of Example.", "court"),
+            (4, "March 18, 2022", "datefiled"),
+        )
+
+        _xml, root = build(doc(*body), *spans)
+
+        self.assertEqual(
+            [c.tag for c in head_of(root)],
+            ["p", "parties", "docketnumber", "court", "decisiondate"],
+        )
+        self.assertEqual(
+            [c.text for c in root.find("parties")], ["DOE", "v.", "ROE"]
+        )
+        self.assertEqual(
+            [c.text for c in root.find("opinion")], ["The motion is denied."]
+        )
+
+    def test_a_caption_of_such_lines_alone_is_head_matter(self):
+        """No line of it has a span that covers it whole."""
+        body, spans = labeled(
+            ["DOE v.", "ROE 2025-0001", "The motion is denied."],
+            (0, "DOE", "party"),
+            (0, "v.", "separator"),
+            (1, "ROE", "party"),
+            (1, "2025-0001", "docketnumber"),
+        )
+
+        _xml, root = build(doc(*body), *spans)
+
+        self.assertEqual(
+            [c.tag for c in head_of(root)], ["parties", "docketnumber"]
+        )
+        self.assertEqual(
+            [c.tag for c in root.find("parties")],
+            ["party", "separator", "party"],
+        )
+
+    def test_a_line_with_bare_words_does_not_carry_the_head_matter(self):
+        """A date and a court named in a sentence are no caption line.
+
+        The first line has no span, so the leading run of tagged
+        paragraphs is empty and the caption lines alone say where the
+        head matter ends.
+        """
+        body, spans = labeled(
+            [
+                "2022-Ohio-871",
+                "DOE v. ROE",
+                "The Example Court ruled on March 18, 2022 and we agree.",
+            ],
+            (1, "DOE", "party"),
+            (1, "v.", "separator"),
+            (1, "ROE", "party"),
+            (2, "Example Court", "court"),
+            (2, "March 18, 2022", "datefiled"),
+        )
+
+        _xml, root = build(doc(*body), *spans)
+
+        self.assertEqual(
+            [c.tag for c in head_of(root)], ["citation", "parties"]
+        )
+        self.assertEqual(len(root.findall("opinion/p")), 1)
+
+
 class TestTheHeadMatterHasNoBold(TestCase):
     """The engines read a caption in bold; a CAP head matter has none (#474)."""
 
