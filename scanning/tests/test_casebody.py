@@ -737,6 +737,187 @@ class TestTheText(TestCase):
         self.assertEqual(root.find("opinion/p").text, "a self-made man")
 
 
+class TestTheLineEndsOfACaption(TestCase):
+    """A word a line end broke in the head matter is joined (#682).
+
+    The ensemble folds a caption's line ends to spaces, so the break
+    reaches the approved text as ``PRO- TECTION``. The text of the
+    opinion says whether the halves are one word or a compound.
+    """
+
+    def caption(self, party, *body, footnotes=()):
+        """Return the party element of a caption over ``body``."""
+        approved_doc = doc(
+            para(party),
+            para("SMITH, J."),
+            *(para(text) for text in body),
+            footnotes=footnotes,
+        )
+        _xml, root = build(
+            approved_doc,
+            span(0, 0, len(party), "party"),
+            span(1, 0, 9, "author"),
+        )
+        return root.find("parties/party").text
+
+    def test_a_word_the_opinion_writes_whole_loses_its_hyphen(self):
+        # 2926/693 (396 So. 3d 693), the example of the issue.
+        self.assertEqual(
+            self.caption(
+                "FLORIDA DEPARTMENT OF ENVIRONMENTAL PRO- TECTION, Appellee.",
+                "The Department of Environmental Protection denied it.",
+            ),
+            "FLORIDA DEPARTMENT OF ENVIRONMENTAL PROTECTION, Appellee.",
+        )
+
+    def test_a_compound_the_opinion_writes_keeps_its_hyphen(self):
+        self.assertEqual(
+            self.caption(
+                "Jorge Luis VALAREZO- TIRADO, Petitioner",
+                "Valarezo-Tirado asks for review.",
+            ),
+            "Jorge Luis VALAREZO-TIRADO, Petitioner",
+        )
+
+    def test_two_words_of_the_opinion_are_a_compound(self):
+        self.assertEqual(
+            self.caption(
+                "BOARD OF PAROLE AND POST- PRISON SUPERVISION",
+                "He was released from prison. The post office was closed.",
+            ),
+            "BOARD OF PAROLE AND POST-PRISON SUPERVISION",
+        )
+
+    def test_the_roles_keep_their_hyphen_with_no_proof(self):
+        """A one-page order names its parties once."""
+        for written, expected in (
+            ("John DOE, Defendant- Appellant.", "Defendant-Appellant."),
+            ("John DOE, DEFENDANT- APPELLANT.", "DEFENDANT-APPELLANT."),
+            ("John DOE, Appellee/Cross- Appellant,", "Cross-Appellant,"),
+            ("John DOE, Third- Party Defendant", "Third-Party Defendant"),
+        ):
+            with self.subTest(written=written):
+                self.assertTrue(
+                    self.caption(written, "Denied.").endswith(expected)
+                )
+
+    def test_a_broken_role_is_joined_with_no_proof(self):
+        for written, expected in (
+            ("John DOE, Respon- dents", "John DOE, Respondents"),
+            ("John DOE, Defendants—Appel- lants,", "Defendants—Appellants,"),
+            ("John DOE, DE- FENDANT", "John DOE, DEFENDANT"),
+        ):
+            with self.subTest(written=written):
+                self.assertTrue(
+                    self.caption(written, "Denied.").endswith(expected)
+                )
+
+    def test_a_lowercase_rest_is_a_broken_word_with_no_proof(self):
+        self.assertEqual(
+            self.caption("Lexington Insur- ance Com- pany", "Denied."),
+            "Lexington Insurance Company",
+        )
+
+    def test_a_capital_after_the_hyphen_is_never_closed_up_on_a_guess(self):
+        """A name joined wrong is worse than a hyphen too many."""
+        for written, expected in (
+            (
+                "the Parent- Child Relationship",
+                "the Parent-Child Relationship",
+            ),
+            ("Ana GARCIA- LOPEZ", "Ana GARCIA-LOPEZ"),
+            (
+                "HEALTH CARE PLAN- NING SECTION",
+                "HEALTH CARE PLAN-NING SECTION",
+            ),
+        ):
+            with self.subTest(written=written):
+                self.assertEqual(self.caption(written, "Denied."), expected)
+
+    def test_a_caption_that_breaks_a_word_twice_is_no_proof_of_it(self):
+        self.assertEqual(
+            self.caption(
+                "ACME INSUR- ANCE CO. and BEST INSUR- ANCE CO.",
+                "The insurance policies lapsed.",
+            ),
+            "ACME INSURANCE CO. and BEST INSURANCE CO.",
+        )
+
+    def test_a_footnote_is_proof_too(self):
+        self.assertEqual(
+            self.caption(
+                "TRI STATE ENTER- PRISES, LLC",
+                "Denied.",
+                footnotes=[note("1", text="Tri State Enterprises is new.")],
+            ),
+            "TRI STATE ENTERPRISES, LLC",
+        )
+
+    def test_a_hanging_hyphen_keeps_its_space(self):
+        text = "PRE- AND POST-TRIAL SERVICES"
+
+        self.assertEqual(self.caption(text, "Denied."), text)
+
+    def test_a_proved_word_is_no_hanging_hyphen(self):
+        for written, proof, expected in (
+            ("John ROE, May- or of Miami", "The mayor voted.", "Mayor of"),
+            ("In re John ROE, Debt- or.", "Denied.", "Debtor."),
+        ):
+            with self.subTest(written=written):
+                self.assertIn(expected, self.caption(written, proof))
+
+    def test_a_number_is_no_word(self):
+        text = "No. CP-23-CR- 2021 and A- 12"
+
+        self.assertEqual(self.caption(text, "Denied."), text)
+
+    def test_the_opinion_keeps_its_own_spaces(self):
+        """The body's line ends are the projection's, never this rule's."""
+        _xml, root = build(
+            doc(
+                para("SMITH, J."),
+                para("He paid for pre- and post- shift work."),
+            ),
+            span(0, 0, 9, "author"),
+        )
+
+        self.assertEqual(
+            root.find("opinion/p").text,
+            "He paid for pre- and post- shift work.",
+        )
+
+    def test_a_span_moves_with_the_join(self):
+        text = "Ann ROE, Appel- lant, v. STATE"
+        approved_doc = doc(para(text), para("SMITH, J."), para("Denied."))
+
+        _xml, root = build(
+            approved_doc,
+            span(0, 0, 21, "party"),
+            span(0, 22, 24, "separator"),
+            span(0, 25, 30, "party"),
+            span(1, 0, 9, "author"),
+        )
+
+        self.assertEqual(
+            [child.text for child in root.find("parties")],
+            ["Ann ROE, Appellant,", "v.", "STATE"],
+        )
+
+    def test_a_gap_between_two_spans_is_left_alone(self):
+        text = "Ann ROE- DOE"
+        approved_doc = doc(para(text), para("SMITH, J."), para("Denied."))
+
+        xml, _root = build(
+            approved_doc,
+            span(0, 0, 8, "party"),
+            span(0, 9, 12, "attorneys"),
+            span(1, 0, 9, "author"),
+        )
+
+        self.assertIn("<party>Ann ROE-</party>", xml)
+        self.assertIn("<attorneys>DOE</attorneys>", xml)
+
+
 class TestTheRefusals(TestCase):
     """A span that does not address the body is refused."""
 
@@ -1399,6 +1580,7 @@ class TestTheModuleIsPure(TestCase):
                 "re",
                 "xml.etree.ElementTree",
                 "bisect",
+                "collections",
                 "dataclasses",
                 "scanning.markup",
                 "eyecite",
