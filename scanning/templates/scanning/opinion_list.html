@@ -57,6 +57,12 @@
                value="{{ current_volume }}" placeholder="e.g. 237" class="input-text w-full">
       </div>
       <div class="flex-1">
+        <label for="filter-printed-page" class="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Page</label>
+        <input id="filter-printed-page" name="printed_page" type="text" inputmode="numeric" pattern="[0-9]*"
+               value="{{ current_printed_page }}" placeholder="e.g. 1045" class="input-text w-full"
+               title="The opinions that print this page: the one that starts on it and the one that runs over it">
+      </div>
+      <div class="flex-1">
         <label for="filter-status" class="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Status</label>
         <select id="filter-status" name="status" class="input-text w-full">
           <option value="">All</option>
@@ -187,7 +193,7 @@
 {% if page_obj.has_other_pages %}
 <nav class="flex items-center justify-center gap-2 mt-6" aria-label="Pagination">
   {% if page_obj.has_previous %}
-  <a href="?page={{ page_obj.previous_page_number }}{% if current_scan %}&scan={{ current_scan }}{% endif %}{% if current_status %}&status={{ current_status }}{% endif %}{% if current_reporter %}&reporter={{ current_reporter }}{% endif %}{% if current_volume %}&volume={{ current_volume }}{% endif %}{% if current_blocking %}&blocking=1{% elif current_non_blocking %}&blocking=0{% endif %}{% if current_pictures %}&pictures=1{% elif current_no_pictures %}&pictures=0{% endif %}{% if current_tagged %}&tagged=1{% elif current_untagged %}&tagged=0{% endif %}{% if current_sort %}&sort={{ current_sort }}{% endif %}"
+  <a href="?page={{ page_obj.previous_page_number }}{% if current_scan %}&scan={{ current_scan }}{% endif %}{% if current_status %}&status={{ current_status }}{% endif %}{% if current_reporter %}&reporter={{ current_reporter }}{% endif %}{% if current_volume %}&volume={{ current_volume }}{% endif %}{% if current_printed_page %}&printed_page={{ current_printed_page }}{% endif %}{% if current_blocking %}&blocking=1{% elif current_non_blocking %}&blocking=0{% endif %}{% if current_pictures %}&pictures=1{% elif current_no_pictures %}&pictures=0{% endif %}{% if current_tagged %}&tagged=1{% elif current_untagged %}&tagged=0{% endif %}{% if current_sort %}&sort={{ current_sort }}{% endif %}"
      class="btn-outline text-sm">&laquo; Previous</a>
   {% endif %}
 
@@ -196,7 +202,7 @@
   </span>
 
   {% if page_obj.has_next %}
-  <a href="?page={{ page_obj.next_page_number }}{% if current_scan %}&scan={{ current_scan }}{% endif %}{% if current_status %}&status={{ current_status }}{% endif %}{% if current_reporter %}&reporter={{ current_reporter }}{% endif %}{% if current_volume %}&volume={{ current_volume }}{% endif %}{% if current_blocking %}&blocking=1{% elif current_non_blocking %}&blocking=0{% endif %}{% if current_pictures %}&pictures=1{% elif current_no_pictures %}&pictures=0{% endif %}{% if current_tagged %}&tagged=1{% elif current_untagged %}&tagged=0{% endif %}{% if current_sort %}&sort={{ current_sort }}{% endif %}"
+  <a href="?page={{ page_obj.next_page_number }}{% if current_scan %}&scan={{ current_scan }}{% endif %}{% if current_status %}&status={{ current_status }}{% endif %}{% if current_reporter %}&reporter={{ current_reporter }}{% endif %}{% if current_volume %}&volume={{ current_volume }}{% endif %}{% if current_printed_page %}&printed_page={{ current_printed_page }}{% endif %}{% if current_blocking %}&blocking=1{% elif current_non_blocking %}&blocking=0{% endif %}{% if current_pictures %}&pictures=1{% elif current_no_pictures %}&pictures=0{% endif %}{% if current_tagged %}&tagged=1{% elif current_untagged %}&tagged=0{% endif %}{% if current_sort %}&sort={{ current_sort }}{% endif %}"
      class="btn-outline text-sm">Next &raquo;</a>
   {% endif %}
 </nav>

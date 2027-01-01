@@ -1593,6 +1593,17 @@ class TestTheBlockingPage(ScanningTestCase):
         )
         self.assertIn(f"opinion={self.waiting.pk}", answer.context["query"])
 
+    def test_the_walks_pages_keep_the_printed_page(self):
+        """A page filter in the address narrows every page of the walk."""
+        page = self.waiting.first_printed_page
+        answer = self.client.get(
+            reverse("opinion_blocking_review"),
+            {"scan": self.scan.pk, "printed_page": page},
+        )
+
+        self.assertIn(f"printed_page={page}", answer.context["query"])
+        self.assertNotIn("printed_page", answer.context["list_url"])
+
     def test_an_opinion_alone_is_a_scope(self):
         answer = self.client.get(
             reverse("opinion_blocking_review") + f"?opinion={self.waiting.pk}"

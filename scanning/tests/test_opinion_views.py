@@ -169,6 +169,100 @@ class TestOpinionList(ScanningTestCase):
         self.assertIn(self.opinion, rows)
         self.assertNotIn(other, rows)
 
+    def test_the_page_filter_keeps_the_opinions_that_print_the_page(self):
+        """A page inside an opinion finds it, not only its first page."""
+        before = OpinionFactory(
+            scan=self.scan, first_printed_page=400, last_printed_page=412
+        )
+        after = OpinionFactory(
+            scan=self.scan, first_printed_page=415, last_printed_page=420
+        )
+        away = OpinionFactory(
+            scan=self.scan, first_printed_page=421, last_printed_page=430
+        )
+
+        for page, kept in (
+            ("412", [before, self.opinion]),
+            ("414", [self.opinion]),
+            ("415", [self.opinion, after]),
+        ):
+            with self.subTest(page=page):
+                response = self.client.get(
+                    reverse("opinion_list"),
+                    {"scan": self.scan.pk, "printed_page": page},
+                )
+
+                self.assertEqual(list(response.context["page_obj"]), kept)
+                self.assertNotIn(away, response.context["page_obj"])
+                self.assertEqual(
+                    response.context["current_printed_page"], page
+                )
+
+    def test_the_page_filter_narrows_a_reporter_and_a_volume_number(self):
+        other = OpinionFactory(
+            scan=ScanFactory(volume=238),
+            first_printed_page=412,
+            last_printed_page=415,
+        )
+
+        for query in ({"reporter": self.reporter.pk}, {"volume": "237"}):
+            with self.subTest(query=query):
+                response = self.client.get(
+                    reverse("opinion_list"), {**query, "printed_page": "413"}
+                )
+
+                rows = list(response.context["page_obj"])
+                self.assertEqual(rows, [self.opinion])
+                self.assertNotIn(other, rows)
+
+    def test_the_page_filter_alone_reads_every_volume(self):
+        other = OpinionFactory(
+            scan=ScanFactory(volume=238),
+            first_printed_page=410,
+            last_printed_page=413,
+        )
+        away = OpinionFactory(
+            scan=self.scan, first_printed_page=416, last_printed_page=420
+        )
+
+        response = self.client.get(
+            reverse("opinion_list"), {"printed_page": "413"}
+        )
+
+        self.assertEqual(
+            list(response.context["page_obj"]), [other, self.opinion]
+        )
+        self.assertNotIn(away, response.context["page_obj"])
+
+    def test_a_page_that_is_not_a_number_is_refused(self):
+        for value in ("notanumber", "\u00b2"):
+            with self.subTest(value=value):
+                response = self.client.get(
+                    reverse("opinion_list"),
+                    {"scan": self.scan.pk, "printed_page": value},
+                )
+
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.context["current_printed_page"], "")
+                self.assertContains(response, "Page must be a number.")
+
+    def test_the_pagination_links_carry_the_page_filter(self):
+        """The pagination's own ``page`` is another parameter."""
+        for index in range(1, views.OPINIONS_PER_PAGE + 1):
+            OpinionFactory(
+                scan=self.scan,
+                first_printed_page=412,
+                last_printed_page=412,
+                index_in_page=index,
+            )
+
+        response = self.client.get(
+            reverse("opinion_list"),
+            {"scan": self.scan.pk, "printed_page": "412"},
+        )
+
+        self.assertContains(response, "&printed_page=412")
+
     def test_the_status_filter_narrows_the_list(self):
         other = OpinionFactory(
             scan=self.scan, status=OpinionReviewStatus.PROCESSING
